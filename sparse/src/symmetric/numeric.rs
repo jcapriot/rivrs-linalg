@@ -1104,23 +1104,27 @@ pub(crate) fn contrib_panel_width(n: usize, par: Par) -> usize {
     }
 }
 
-/// Front size from which the contribution block is built and updated with
-/// the front's own parallelism. Fronts of this size (the default
-/// `l0_max_front`) are factored one at a time with all threads on their
-/// contribution GEMM, which needs the wide panels of
-/// [`contrib_panel_width`] (narrow ones cost 5-10%). Smaller fronts run
-/// concurrently in the parallel subtrees, one per thread: splitting each
-/// panel's GEMM across threads there only adds overhead, and wide panels
-/// would waste up to half of a small block.
+/// Front size from which the contribution block gets the wide panels of
+/// [`contrib_panel_width`] even when built single-threaded (narrow ones cost
+/// the contribution GEMM 5-10%), and from which a front inside an L0
+/// subtree builds and updates its contribution block with its own
+/// parallelism. No front of the default `l0_max_front` is in a subtree.
 const CB_WIDE_PANEL_MIN_FRONT: usize = 4096;
 
 /// Parallelism for the contribution block of an `m`-row front factored with
 /// `par`: its panel width, its fill and its contribution GEMM.
-fn cb_par(m: usize, par: Par) -> Par {
-    if m >= CB_WIDE_PANEL_MIN_FRONT {
-        par
-    } else {
+///
+/// Fronts in the L0 subtrees (`in_subtree`) run concurrently, one per
+/// thread, so splitting their panels' GEMM across threads only adds
+/// overhead, and wide panels would waste up to half of a small block.
+/// Fronts above the layer are factored one at a time with every thread, so
+/// they use `par` at any size (c-71's top fronts are all below 4096 rows,
+/// and building their blocks sequentially doubled its 8-thread time).
+fn cb_par(m: usize, par: Par, in_subtree: bool) -> Par {
+    if in_subtree && m < CB_WIDE_PANEL_MIN_FRONT {
         Par::Seq
+    } else {
+        par
     }
 }
 
@@ -2141,6 +2145,7 @@ fn factor_single_supernode<T: Scalar>(
     scaling: Option<&[f64]>,
     workspace: &mut FactorizationWorkspace<T>,
     assembly_maps: &AssemblyMaps,
+    in_subtree: bool,
 ) -> Result<SupernodeResult<T>, SparseError> {
     // 1. Collect delayed columns from children into workspace buffer
     workspace.delayed_cols_buf.clear();
@@ -2190,7 +2195,8 @@ fn factor_single_supernode<T: Scalar>(
     }
 
     // Children assembled in the same pass as the zeroing: no delays on either
-    // side and a strictly increasing row map (the usual case). The rest go
+    // side (the usual case), so the part of the row map in the NFS rows is
+    // increasing (see `assemble_split_front`). Children with delays go
     // through the extend-add loop below.
     let ea_children_begin = assembly_maps.ea_snode_child_begin[s];
     let child_map = |i: usize, cb: &ContributionBlock<T>| -> &[u32] {
@@ -2203,9 +2209,7 @@ fn factor_single_supernode<T: Scalar>(
         .enumerate()
         .map(|(i, opt_cb)| {
             opt_cb.as_ref().is_some_and(|cb| {
-                no_delays_in
-                    && cb.num_delayed == 0
-                    && child_map(i, cb).windows(2).all(|w| w[0] < w[1])
+                no_delays_in && cb.num_delayed == 0 && nfs_map_increasing(child_map(i, cb), k)
             })
         })
         .collect();
@@ -2235,40 +2239,23 @@ fn factor_single_supernode<T: Scalar>(
             })
             .collect();
         let release = releases_children(&children);
-        let index = ChildIndex::new(m, children.iter().map(|c| c.1));
-        let index = index.as_ref();
-        zero_and_extend_add(
+        let par = cb_par(m, effective_par, in_subtree);
+        // Large fronts are factored one at a time, so they get the wide
+        // panels even single-threaded: with 256-wide panels the contribution
+        // GEMM ran at 76 instead of 83 GFLOP/s on one core.
+        let width = if m >= CB_WIDE_PANEL_MIN_FRONT {
+            contrib_panel_width(nfs, Par::rayon(2))
+        } else {
+            contrib_panel_width(nfs, par)
+        };
+        assemble_split_front(
             workspace.frontal_data.as_mut().submatrix_mut(0, 0, m, k),
             &mut children,
-            index,
+            width,
             release,
             effective_par,
-        );
-        if nfs > 0 {
-            let par = cb_par(m, effective_par);
-            // Large fronts are factored one at a time, so they get the wide
-            // panels even single-threaded: with 256-wide panels the
-            // contribution GEMM ran at 76 instead of 83 GFLOP/s on one core.
-            let width = if m >= CB_WIDE_PANEL_MIN_FRONT {
-                contrib_panel_width(nfs, Par::rayon(2))
-            } else {
-                contrib_panel_width(nfs, par)
-            };
-            BlockedLower::zeroed_with_state(
-                nfs,
-                width,
-                par,
-                &mut children,
-                &|ch, jc, col| add_children_col(k + jc, col, ch, index),
-                &mut |ch, jc_end| {
-                    if release {
-                        release_consumed(ch, k + jc_end);
-                    }
-                },
-            )
-        } else {
-            BlockedLower::empty()
-        }
+            par,
+        )
     };
 
     // With the diagnostic feature, `zero_time` includes the extend-add of the
@@ -2420,7 +2407,7 @@ fn factor_single_supernode<T: Scalar>(
             &result.d,
             &mut nfs_block,
             &mut workspace.ld_workspace,
-            cb_par(m, effective_par),
+            cb_par(m, effective_par, in_subtree),
         );
     }
 
@@ -2482,7 +2469,7 @@ fn factor_single_supernode<T: Scalar>(
                 &workspace.frontal_row_indices,
                 &result,
                 &nfs_block,
-                cb_par(m, effective_par),
+                cb_par(m, effective_par, in_subtree),
             )
         })
     } else {
@@ -3097,13 +3084,14 @@ fn factor_tree<T: Scalar>(
                     #[cfg(feature = "diagnostic")]
                     let t_start = phase_a_start.elapsed().as_secs_f64();
                     let order = dfs_postorder(&[root], &visit, |_| true);
-                    let results = match factor_in_order(&ctx, &order, &mut st.ws, &mut st.pending) {
-                        Ok(r) => r,
-                        Err(e) => {
-                            failed.store(true, Ordering::Relaxed);
-                            return Err(e);
-                        }
-                    };
+                    let results =
+                        match factor_in_order(&ctx, &order, &mut st.ws, &mut st.pending, true) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                failed.store(true, Ordering::Relaxed);
+                                return Err(e);
+                            }
+                        };
                     let contribution = st.pending[root].take();
                     #[cfg(feature = "diagnostic")]
                     if let Ok(mut v) = subtree_times.lock() {
@@ -3183,7 +3171,7 @@ fn factor_tree<T: Scalar>(
         .map(|&s| front_dims(&supernodes[s]))
         .fold((0, 0), |(a, b), (k, m)| (a.max(k), b.max(m)));
     let mut ws = FactorizationWorkspace::new(max_front, max_fs, n);
-    all_results.extend(factor_in_order(&ctx, &order, &mut ws, &mut pending)?);
+    all_results.extend(factor_in_order(&ctx, &order, &mut ws, &mut pending, false)?);
 
     #[cfg(feature = "diagnostic")]
     if std::env::var("RIVRS_MEMDEBUG").is_ok_and(|v| v == "1") {
@@ -3214,12 +3202,15 @@ fn factor_tree<T: Scalar>(
 /// child contribution blocks from `pending` and storing each node's own.
 ///
 /// Small-leaf subtree members are skipped until the subtree root is reached,
-/// where the whole subtree is factored by the fast path.
+/// where the whole subtree is factored by the fast path. `in_subtree` says
+/// the nodes belong to an L0 subtree (phase A), factored concurrently with
+/// others, rather than to the top of the tree (phase B).
 fn factor_in_order<T: Scalar>(
     ctx: &TreeCtx<'_, T>,
     order: &[usize],
     ws: &mut FactorizationWorkspace<T>,
     pending: &mut [Option<ContributionBlock<T>>],
+    in_subtree: bool,
 ) -> Result<Vec<(usize, FrontFactors<T>, PerSupernodeStats)>, SparseError> {
     let mut out = Vec::with_capacity(order.len());
     for &s in order {
@@ -3263,6 +3254,7 @@ fn factor_in_order<T: Scalar>(
             ctx.scaling,
             ws,
             ctx.assembly_maps,
+            in_subtree,
         )?;
         #[cfg(feature = "diagnostic")]
         if let Some(cb) = &result.contribution {
@@ -3874,7 +3866,7 @@ fn extend_add_mapped_seq<T: Scalar>(
 /// DRAM-bandwidth bound.
 fn zero_and_extend_add<T: Scalar>(
     mut front: MatMut<'_, T>,
-    children: &mut [(&mut BlockedLower<T>, &[u32])],
+    children: &mut [AsmChild<'_, T>],
     index: Option<&ChildIndex>,
     release: bool,
     par: Par,
@@ -3889,7 +3881,7 @@ fn zero_and_extend_add<T: Scalar>(
     while c0 < nc {
         let c1 = (c0 + batch).min(nc);
         {
-            let ch: &[(&mut BlockedLower<T>, &[u32])] = children;
+            let ch: &[AsmChild<'_, T>] = children;
             for_each_col_mut(
                 front.as_mut().subcols_mut(c0, c1 - c0),
                 c0,
@@ -3929,17 +3921,25 @@ fn releases_children<T: Scalar>(children: &[(&mut BlockedLower<T>, &[u32])]) -> 
 }
 
 /// Release each child's columns that map to parent columns `< c_end`: with
-/// increasing row maps they have all been added into the parent.
-fn release_consumed<T: Scalar>(children: &mut [(&mut BlockedLower<T>, &[u32])], c_end: usize) {
-    for (cb, map) in children.iter_mut() {
-        let done = map.partition_point(|&r| (r as usize) < c_end);
-        cb.release_cols_before(done);
+/// increasing row maps they have all been added into the parent. For a
+/// child read through `pos`, the columns before its first unconsumed one
+/// that are not in `pos` landed in fully-summed columns and were scattered
+/// before this pass.
+fn release_consumed<T: Scalar>(children: &mut [AsmChild<'_, T>], c_end: usize) {
+    for ch in children.iter_mut() {
+        let t = ch.map.partition_point(|&r| (r as usize) < c_end);
+        let done = match ch.pos {
+            None => t,
+            Some(pos) => pos.get(t).map_or(ch.cb.dim(), |&p| p as usize),
+        };
+        ch.cb.release_cols_before(done);
     }
 }
 
 /// Add each child's column that maps to parent column `c` into `col`, which
 /// holds rows `c..` of that column (`col[0]` is the diagonal). Row maps must
-/// be strictly increasing.
+/// be strictly increasing. A child read through `pos` contributes only the
+/// rows listed there (gathered from its column).
 ///
 /// The child columns come from `index` when there is one (many children),
 /// and otherwise from a binary search of each child's map. Both visit the
@@ -3948,26 +3948,191 @@ fn release_consumed<T: Scalar>(children: &mut [(&mut BlockedLower<T>, &[u32])], 
 fn add_children_col<T: Scalar>(
     c: usize,
     col: &mut [T],
-    children: &[(&mut BlockedLower<T>, &[u32])],
+    children: &[AsmChild<'_, T>],
     index: Option<&ChildIndex>,
 ) {
-    let mut add = |ci: usize, j: usize| {
-        let (cb, map) = &children[ci];
-        for (&li, &v) in map[j..].iter().zip(cb.col(j)) {
-            col[li as usize - c] += v;
+    let mut add = |ci: usize, t: usize| {
+        let ch = &children[ci];
+        match ch.pos {
+            None => {
+                for (&li, &v) in ch.map[t..].iter().zip(ch.cb.col(t)) {
+                    col[li as usize - c] += v;
+                }
+            }
+            Some(pos) => {
+                let j = pos[t] as usize;
+                let src = ch.cb.col(j);
+                for (&li, &p) in ch.map[t..].iter().zip(&pos[t..]) {
+                    col[li as usize - c] += src[p as usize - j];
+                }
+            }
         }
     };
     match index {
         Some(idx) => {
-            for &(ci, j) in idx.cols(c) {
-                add(ci as usize, j as usize);
+            for &(ci, t) in idx.cols(c) {
+                add(ci as usize, t as usize);
             }
         }
         None => {
-            for (ci, (_, map)) in children.iter().enumerate() {
-                if let Ok(j) = map.binary_search(&(c as u32)) {
-                    add(ci, j);
+            for (ci, ch) in children.iter().enumerate() {
+                if let Ok(t) = ch.map.binary_search(&(c as u32)) {
+                    add(ci, t);
                 }
+            }
+        }
+    }
+}
+
+/// A child's contribution block as the column-oriented assembly reads it:
+/// `map[t]` is the parent row of child row `pos[t]` (of child row `t` when
+/// `pos` is `None`), and `map` is strictly increasing.
+struct AsmChild<'a, T: Scalar> {
+    cb: &'a mut BlockedLower<T>,
+    map: &'a [u32],
+    pos: Option<&'a [u32]>,
+}
+
+/// Whether the part of a child's row map that lands in the NFS rows
+/// (`>= k`) is strictly increasing. It always is for a child without
+/// delays: its rows and the parent's pattern rows are both in elimination
+/// order. Only the fully-summed rows can be out of order, when an
+/// amalgamated parent owns several column ranges.
+fn nfs_map_increasing(map: &[u32], k: usize) -> bool {
+    let mut last: Option<u32> = None;
+    for &r in map.iter().filter(|&&r| r as usize >= k) {
+        if last.is_some_and(|l| l >= r) {
+            return false;
+        }
+        last = Some(r);
+    }
+    true
+}
+
+/// Zero a split front and add the children's contribution blocks into it:
+/// the fully-summed columns `fs` (`m × k`) in place, and the NFS×NFS block
+/// built as panels of width `width` with parallelism `cb_par` and returned.
+///
+/// `children` hold full row maps (child row -> front row), each with an
+/// increasing NFS part ([`nfs_map_increasing`]). A child whose whole map is
+/// increasing is added column by column in both passes, each parent column
+/// while it is in cache. For the others (fully-summed rows interleaved with
+/// the pattern, which amalgamation produces) the entries landing in the
+/// fully-summed columns are scattered first, and the rows landing in the
+/// NFS×NFS block go through the same parallel column pass as everyone
+/// else. Before this split those children went through a sequential
+/// entry-by-entry scatter, which on c-71 carried three quarters of the
+/// assembled entries. With `release`, children's columns are handed back to
+/// the OS as soon as they have been added.
+fn assemble_split_front<T: Scalar>(
+    mut fs: MatMut<'_, T>,
+    children: &mut [(&mut BlockedLower<T>, &[u32])],
+    width: usize,
+    release: bool,
+    fs_par: Par,
+    cb_par: Par,
+) -> BlockedLower<T> {
+    let (m, k) = (fs.nrows(), fs.ncols());
+    let nfs = m - k;
+    // `(map, pos)` restricted to the NFS rows, for children whose full map
+    // is not increasing.
+    let split: Vec<Option<(Vec<u32>, Vec<u32>)>> = children
+        .iter()
+        .map(|(_, map)| {
+            debug_assert!(nfs_map_increasing(map, k));
+            if map.windows(2).all(|w| w[0] < w[1]) {
+                return None;
+            }
+            let pos: Vec<u32> = (0..map.len() as u32)
+                .filter(|&i| map[i as usize] as usize >= k)
+                .collect();
+            let nmap = pos.iter().map(|&i| map[i as usize]).collect();
+            Some((nmap, pos))
+        })
+        .collect();
+
+    // Fully-summed columns: zero them and add the increasing children in one
+    // pass. The others must not take part: their columns are not consumed
+    // until the scatter below, so they must not be released here.
+    {
+        let mut mono: Vec<AsmChild<'_, T>> = children
+            .iter_mut()
+            .zip(&split)
+            .filter(|(_, sp)| sp.is_none())
+            .map(|((cb, map), _)| AsmChild {
+                cb: &mut **cb,
+                map,
+                pos: None,
+            })
+            .collect();
+        let index = ChildIndex::new(k, mono.iter().map(|ch| ch.map));
+        zero_and_extend_add(fs.as_mut(), &mut mono, index.as_ref(), release, fs_par);
+    }
+    for ((cb, map), _) in children.iter().zip(&split).filter(|(_, sp)| sp.is_some()) {
+        scatter_fs_entries(fs.as_mut(), cb, map);
+    }
+
+    if nfs == 0 {
+        return BlockedLower::empty();
+    }
+    let mut all: Vec<AsmChild<'_, T>> = children
+        .iter_mut()
+        .zip(&split)
+        .map(|((cb, map), sp)| match sp {
+            None => AsmChild {
+                cb: &mut **cb,
+                map,
+                pos: None,
+            },
+            Some((nmap, pos)) => AsmChild {
+                cb: &mut **cb,
+                map: nmap,
+                pos: Some(pos),
+            },
+        })
+        .collect();
+    let index = ChildIndex::new(m, all.iter().map(|ch| ch.map));
+    let index = index.as_ref();
+    BlockedLower::zeroed_with_state(
+        nfs,
+        width,
+        cb_par,
+        &mut all,
+        &|ch, jc, col| add_children_col(k + jc, col, ch, index),
+        &mut |ch, jc_end| {
+            if release {
+                release_consumed(ch, k + jc_end);
+            }
+        },
+    )
+}
+
+/// Add a child's entries that land in the fully-summed columns `0..k` of a
+/// front: every entry of a column mapped to a fully-summed row, and the
+/// fully-summed rows of the others (which land there by symmetry).
+/// Sequential: these are the few entries of a child whose rows interleave.
+fn scatter_fs_entries<T: Scalar>(mut fs: MatMut<'_, T>, cb: &BlockedLower<T>, map: &[u32]) {
+    let k = fs.ncols();
+    let n = map.len();
+    let fs_rows: Vec<u32> = (0..n as u32)
+        .filter(|&i| (map[i as usize] as usize) < k)
+        .collect();
+    for j in 0..n {
+        let lj = map[j] as usize;
+        let src = cb.col(j);
+        if lj < k {
+            for (&li, &v) in map[j..].iter().zip(src) {
+                let li = li as usize;
+                if li >= lj {
+                    fs[(li, lj)] += v;
+                } else {
+                    fs[(lj, li)] += v;
+                }
+            }
+        } else {
+            let start = fs_rows.partition_point(|&i| (i as usize) <= j);
+            for &i in &fs_rows[start..] {
+                fs[(lj, map[i as usize] as usize)] += src[i as usize - j];
             }
         }
     }
@@ -4337,12 +4502,12 @@ mod tests {
                         BlockedLower::from_columns(map.len(), |j| &d.col_as_slice(j)[j..])
                     })
                     .collect();
-                let mut children: Vec<(&mut BlockedLower<f64>, &[u32])> = cbs
+                let mut children: Vec<AsmChild<'_, f64>> = cbs
                     .iter_mut()
                     .zip(&blocks)
-                    .map(|(cb, (_, map))| (cb, &map[..]))
+                    .map(|(cb, (_, map))| AsmChild { cb, map, pos: None })
                     .collect();
-                let index = ChildIndex::new(m, children.iter().map(|c| c.1));
+                let index = ChildIndex::new(m, children.iter().map(|c| c.map));
                 assert_eq!(index.is_some(), n_children >= EA_INDEX_MIN_CHILDREN);
                 let mut got = Mat::<f64>::from_fn(m, m, |_, _| 99.0);
                 zero_and_extend_add(got.as_mut(), &mut children, index.as_ref(), false, par);
@@ -4352,6 +4517,101 @@ mod tests {
                             got[(i, j)],
                             want[(i, j)],
                             "{n_children} children {par:?} ({i}, {j})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Assembling a split front gives the dense extend-add, for children
+    /// whose maps are increasing and for children whose fully-summed rows
+    /// interleave with the rest (amalgamated parents), with and without
+    /// releasing consumed child columns (released pages are NaN in tests).
+    #[test]
+    fn assemble_split_front_matches_dense() {
+        let (m, k) = (300, 70);
+        for n_children in [3usize, 8] {
+            let blocks: Vec<(Mat<f64>, Vec<u32>)> = (0..n_children)
+                .map(|ci| {
+                    // Increasing rows in the NFS part ...
+                    let nfs_rows: Vec<u32> = (k as u32..m as u32)
+                        .filter(|r| (r + ci as u32).is_multiple_of(2 + ci as u32 % 3))
+                        .collect();
+                    // ... and some fully-summed rows, in no particular order.
+                    let fs_rows: Vec<u32> = (0..k as u32)
+                        .filter(|r| (r * 3 + ci as u32).is_multiple_of(4))
+                        .rev()
+                        .collect();
+                    let map: Vec<u32> = if ci % 2 == 0 {
+                        // Monotone: fully-summed rows first, ascending.
+                        let mut f = fs_rows.clone();
+                        f.sort_unstable();
+                        f.into_iter().chain(nfs_rows).collect()
+                    } else {
+                        // Interleaved: a fully-summed row after every few
+                        // NFS rows, as in a front with several owned ranges.
+                        let mut map = Vec::new();
+                        let mut fs = fs_rows.iter();
+                        for (t, &r) in nfs_rows.iter().enumerate() {
+                            if t % 5 == 0 {
+                                map.extend(fs.next());
+                            }
+                            map.push(r);
+                        }
+                        map.extend(fs);
+                        map
+                    };
+                    let n = map.len();
+                    let dense =
+                        Mat::<f64>::from_fn(n, n, |i, j| ((i * 3 + j * 5 + ci) % 17) as f64 - 8.0);
+                    (dense, map)
+                })
+                .collect();
+            assert!(
+                blocks
+                    .iter()
+                    .any(|(_, map)| map.windows(2).any(|w| w[0] > w[1]))
+            );
+            let mut want = Mat::<f64>::zeros(m, m);
+            for (dense, map) in &blocks {
+                for j in 0..map.len() {
+                    for i in j..map.len() {
+                        let (a, b) = (map[i] as usize, map[j] as usize);
+                        want[(a.max(b), a.min(b))] += dense[(i, j)];
+                    }
+                }
+            }
+            for (release, par) in [
+                (false, Par::Seq),
+                (true, Par::Seq),
+                (false, Par::rayon(4)),
+                (true, Par::rayon(4)),
+            ] {
+                let mut cbs: Vec<BlockedLower<f64>> = blocks
+                    .iter()
+                    .map(|(d, map)| {
+                        BlockedLower::from_columns(map.len(), |j| &d.col_as_slice(j)[j..])
+                    })
+                    .collect();
+                let mut children: Vec<(&mut BlockedLower<f64>, &[u32])> = cbs
+                    .iter_mut()
+                    .zip(&blocks)
+                    .map(|(cb, (_, map))| (cb, &map[..]))
+                    .collect();
+                let mut fs = Mat::<f64>::from_fn(m, k, |_, _| 99.0);
+                let nfs = assemble_split_front(fs.as_mut(), &mut children, 64, release, par, par);
+                for j in 0..m {
+                    for i in j..m {
+                        let got = if j < k {
+                            fs[(i, j)]
+                        } else {
+                            nfs.get(i - k, j - k)
+                        };
+                        assert_eq!(
+                            got,
+                            want[(i, j)],
+                            "{n_children} children release={release} {par:?} ({i}, {j})"
                         );
                     }
                 }
@@ -4447,7 +4707,18 @@ mod tests {
         let run = |release: bool, par: Par| {
             let (mut c1, mut c2) = make();
             let mut front = Mat::<f64>::from_fn(m, m, |_, _| 99.0);
-            let mut children = vec![(&mut c1, &map1[..]), (&mut c2, &map2[..])];
+            let mut children = vec![
+                AsmChild {
+                    cb: &mut c1,
+                    map: &map1,
+                    pos: None,
+                },
+                AsmChild {
+                    cb: &mut c2,
+                    map: &map2,
+                    pos: None,
+                },
+            ];
             zero_and_extend_add(front.as_mut(), &mut children, None, release, par);
             front
         };
