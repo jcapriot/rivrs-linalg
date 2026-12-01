@@ -3079,10 +3079,14 @@ fn two_level_factor<T: Scalar>(
         ..options.clone()
     };
     let mut panel_backup = zeros_padded::<T>(m, nb);
+    // Tile width: nb normally, dropped to the inner block size after a
+    // rows-below rollback (so a run of failures re-factors small tiles) and
+    // doubled back towards nb after each clean tile.
+    let mut tile_size = nb;
 
     while remaining_fully_summed > 0 {
         let col_start = global_nelim;
-        let block_cols = remaining_fully_summed.min(nb);
+        let block_cols = remaining_fully_summed.min(tile_size);
 
         let tile_end = col_start + block_cols;
         let rows_below = m - tile_end;
@@ -3208,6 +3212,22 @@ fn two_level_factor<T: Scalar>(
         // (tile part from the tile backup, rows below from the panel backup,
         // both through the tile permutation) and apply the update from the
         // passed columns 0..block_nelim only.
+        // Rolled-back columns after the first failing pivot only failed
+        // because they came after it: once restored and updated they are as
+        // good as unprocessed columns, so they go back into the next tile
+        // instead of being delayed (which in a front that cannot delay sends
+        // them all to the serial TPP fallback).
+        let mut requeued = 0;
+        if block_nelim < tile_nelim {
+            let fail_width = match block_result.d.pivot_type(block_nelim) {
+                PivotType::TwoByTwo { partner } if partner > block_nelim => 2,
+                _ => 1,
+            };
+            requeued = tile_nelim.saturating_sub(block_nelim + fail_width);
+            tile_size = options.inner_block_size.min(nb);
+        } else {
+            tile_size = (tile_size * 2).min(nb);
+        }
         if block_nelim < tile_nelim {
             #[cfg(feature = "diagnostic")]
             let t = std::time::Instant::now();
@@ -3339,11 +3359,17 @@ fn two_level_factor<T: Scalar>(
         }
 
         // ADJUST delayed columns: swap them to end of unprocessed region
-        // so the next outer block processes fresh columns first.
-        if block_nelim < block_cols {
-            let n_failed = block_cols - block_nelim;
-            for i in 0..n_failed {
-                let failed_pos = col_start + block_nelim + i;
+        // so the next outer block processes fresh columns first. The delayed
+        // positions are the first failing pivot and the columns that failed
+        // inside the tile; requeued columns (between them) stay in place and
+        // start the next tile. Largest position first, so a swap never pulls
+        // a delayed column that is still to be moved into the kept region.
+        let n_failed = block_cols - block_nelim - requeued;
+        if n_failed > 0 {
+            let fail_end = tile_nelim - requeued;
+            let delayed = (block_nelim..fail_end).chain(tile_nelim..block_cols);
+            for (i, pos) in delayed.rev().enumerate() {
+                let failed_pos = col_start + pos;
                 let end = col_start + remaining_fully_summed - 1 - i;
                 if failed_pos < end {
                     swap_symmetric(a.rb_mut(), failed_pos, end);
@@ -3370,7 +3396,6 @@ fn two_level_factor<T: Scalar>(
             }
         }
         // Add delayed logs
-        let n_failed = block_cols - block_nelim;
         for i in 0..n_failed {
             let delayed_pos = col_start + remaining_fully_summed - 1 - i;
             pivot_log.push(AptpPivotRecord {
@@ -3382,7 +3407,7 @@ fn two_level_factor<T: Scalar>(
         }
 
         global_nelim += block_nelim;
-        remaining_fully_summed -= block_cols;
+        remaining_fully_summed -= block_nelim + n_failed;
     }
 
     global_d.truncate(global_nelim);
@@ -7514,6 +7539,95 @@ mod tests {
                 (got - want).abs() <= 4.0 * f32::EPSILON * want,
                 "c32 max_modulus {got:e} vs exact {want:e} for {xs:?}"
             );
+        }
+    }
+
+    /// A column that fails only in the rows below its tile delays itself, not
+    /// the rest of the tile: the columns after it are rolled back with it but
+    /// go back into the next tile. Delaying them all sent whole tiles of a
+    /// root front to the serial TPP fallback (DNVS/thread factored 2x slower).
+    #[test]
+    fn test_rows_below_failure_delays_only_failing_column() {
+        struct Case {
+            m: usize,
+            p: usize,
+            nb: usize,
+            ib: usize,
+            seed: u64,
+            /// columns of the fully-summed block to poison
+            poison: &'static [usize],
+        }
+        let case = |m, p, nb, ib, seed, poison| Case {
+            m,
+            p,
+            nb,
+            ib,
+            seed,
+            poison,
+        };
+        let cases = [
+            case(96, 64, 32, 8, 3, &[2]),
+            case(96, 64, 32, 8, 5, &[2, 20]),
+            case(160, 128, 32, 8, 11, &[0, 40, 41, 100]),
+            case(600, 400, 64, 8, 99, &[5, 70, 200]),
+        ];
+        for (idx, c) in cases.iter().enumerate() {
+            let (m, p, nb, ib, seed, poison) = (c.m, c.p, c.nb, c.ib, c.seed, c.poison);
+            let base = deterministic_indefinite_matrix(m, seed, 5.0);
+            let big = 1e6
+                * (0..m)
+                    .flat_map(|i| (0..m).map(move |j| (i, j)))
+                    .fold(0.0f64, |acc, (i, j)| acc.max(base[(i, j)].abs()));
+            let mut poisoned = base.clone();
+            for &col in poison {
+                // Only the non-fully-summed rows: the tile factorization
+                // accepts the column and the rows-below check rejects it.
+                // (Fully-summed rows would, by symmetry, also poison those
+                // later columns.)
+                for r in p..m {
+                    let v = big * (1.0 + 0.01 * r as f64);
+                    poisoned[(r, col)] = v;
+                    poisoned[(col, r)] = v;
+                }
+            }
+            for par in [Par::Seq, Par::rayon(4)] {
+                let opts = AptpOptions {
+                    outer_block_size: nb,
+                    inner_block_size: ib,
+                    threshold: 0.01,
+                    failed_pivot_method: FailedPivotMethod::Pass,
+                    par,
+                    ..AptpOptions::default()
+                };
+                let run = |mat: &Mat<f64>| {
+                    let mut a = mat.clone();
+                    let r = aptp_factor_in_place(a.as_mut(), p, &opts).unwrap();
+                    (a, r)
+                };
+                let (_, base_result) = run(&base);
+                let base_delayed = p - base_result.num_eliminated;
+                let (factored, result) = run(&poisoned);
+                // Each poisoned column is delayed, with at most its 2x2
+                // partner when it was accepted as half of a 2x2 pivot, on top
+                // of whatever the unpoisoned matrix delays.
+                let delayed = &result.delayed_cols;
+                assert_eq!(delayed.len(), p - result.num_eliminated);
+                assert!(
+                    poison.iter().all(|c| delayed.contains(c)),
+                    "case {idx} {par:?}: poisoned {poison:?} not all delayed: {delayed:?}"
+                );
+                assert!(
+                    delayed.len() <= base_delayed + 2 * poison.len(),
+                    "case {idx} {par:?}: {} delayed for {} poisoned columns ({base_delayed} unpoisoned): {delayed:?}",
+                    delayed.len(),
+                    poison.len()
+                );
+                let err = check_partial_factorization_in_place(&poisoned, &factored, p, &result);
+                assert!(
+                    err < 1e-10,
+                    "case {idx} {par:?}: reconstruction error {err:.2e}"
+                );
+            }
         }
     }
 
