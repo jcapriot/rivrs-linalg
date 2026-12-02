@@ -86,6 +86,7 @@ proptest! {
         let options = SolverOptions::default();
         let analyze_opts = rivrs_sparse::symmetric::solver::AnalyzeOptions {
             ordering: options.ordering.clone(),
+            ..rivrs_sparse::symmetric::solver::AnalyzeOptions::default()
         };
         let factor_opts = rivrs_sparse::symmetric::solver::FactorOptions::default();
 

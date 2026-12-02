@@ -16,6 +16,7 @@ use faer::sparse::linalg::cholesky::SymmetricOrdering;
 use faer::sparse::{SparseColMat, Triplet};
 
 use rivrs_sparse::error::SparseError;
+use rivrs_sparse::ordering::MetisOptions;
 use rivrs_sparse::symmetric::{
     AnalyzeOptions, AptpNumeric, AptpOptions, AptpSymbolic, FactorOptions, OrderingStrategy,
     SolverOptions, SparseLDLT,
@@ -867,6 +868,7 @@ fn test_symbolic_only_analyze_amd() {
     // Use symbolic-only analyze (requires AMD or Metis — not MatchOrderMetis)
     let opts = AnalyzeOptions {
         ordering: OrderingStrategy::Amd,
+        ..AnalyzeOptions::default()
     };
     let mut solver = SparseLDLT::analyze(matrix.symbolic(), &opts).expect("symbolic analyze AMD");
     solver
@@ -891,6 +893,7 @@ fn test_match_order_metis_requires_numeric() {
 
     let opts = AnalyzeOptions {
         ordering: OrderingStrategy::MatchOrderMetis,
+        ..AnalyzeOptions::default()
     };
     let result = SparseLDLT::<f64>::analyze(matrix.symbolic(), &opts);
     assert!(
@@ -1065,7 +1068,10 @@ fn test_parallel_factor_ci_subset() {
         } else {
             OrderingStrategy::Metis
         };
-        let analyze_opts = AnalyzeOptions { ordering };
+        let analyze_opts = AnalyzeOptions {
+            ordering,
+            ..AnalyzeOptions::default()
+        };
         let factor_opts = FactorOptions {
             par: Par::rayon(4),
             ..FactorOptions::default()
@@ -1122,6 +1128,7 @@ fn test_parallel_factor_determinism() {
 
     let analyze_opts = AnalyzeOptions {
         ordering: OrderingStrategy::Metis,
+        ..AnalyzeOptions::default()
     };
 
     // Sequential factorization + solve
@@ -1273,6 +1280,7 @@ fn test_parallel_correctness_mixed_sizes() {
     };
     let analyze_opts = AnalyzeOptions {
         ordering: OrderingStrategy::Metis,
+        ..AnalyzeOptions::default()
     };
     let mut solver = SparseLDLT::analyze_with_matrix(&arrow, &analyze_opts).expect("analyze arrow");
     solver.factor(&arrow, &factor_par).expect("factor arrow");
@@ -1374,6 +1382,7 @@ fn test_parallel_solve_determinism() {
 
     let analyze_opts = AnalyzeOptions {
         ordering: OrderingStrategy::Metis,
+        ..AnalyzeOptions::default()
     };
 
     // Sequential
@@ -1857,8 +1866,14 @@ fn test_solve_mat_ci_subset() {
         } else {
             OrderingStrategy::Metis
         };
-        let mut solver =
-            SparseLDLT::analyze_with_matrix(a, &AnalyzeOptions { ordering }).expect("analyze");
+        let mut solver = SparseLDLT::analyze_with_matrix(
+            a,
+            &AnalyzeOptions {
+                ordering,
+                ..AnalyzeOptions::default()
+            },
+        )
+        .expect("analyze");
         solver.factor(a, &FactorOptions::default()).expect("factor");
 
         let k = 5;
@@ -1913,4 +1928,106 @@ fn test_solve_mat_ci_subset() {
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// METIS options
+// ---------------------------------------------------------------------------
+
+/// k×k 5-point grid Laplacian with a shifted diagonal, full symmetric storage.
+fn grid_matrix(k: usize) -> SparseColMat<usize, f64> {
+    let n = k * k;
+    let mut t = Vec::new();
+    for r in 0..k {
+        for c in 0..k {
+            let i = r * k + c;
+            t.push(Triplet::new(i, i, 4.5));
+            if c + 1 < k {
+                t.push(Triplet::new(i, i + 1, -1.0));
+                t.push(Triplet::new(i + 1, i, -1.0));
+            }
+            if r + 1 < k {
+                t.push(Triplet::new(i, i + k, -1.0));
+                t.push(Triplet::new(i + k, i, -1.0));
+            }
+        }
+    }
+    SparseColMat::try_new_from_triplets(n, n, &t).unwrap()
+}
+
+/// Front sizes in postorder, as a fingerprint of the assembly tree.
+fn front_sizes(solver: &SparseLDLT<f64>) -> Vec<usize> {
+    solver
+        .per_supernode_stats()
+        .unwrap()
+        .iter()
+        .map(|s| s.front_size)
+        .collect()
+}
+
+#[test]
+fn test_metis_nseps_through_analyze_options() {
+    let a = grid_matrix(80);
+    let n = a.nrows();
+    let b = Col::from_fn(n, |i| ((i + 1) as f64).sin());
+    for ordering in [OrderingStrategy::Metis, OrderingStrategy::MatchOrderMetis] {
+        let mut trees = Vec::new();
+        for nseps in [1, 3] {
+            let opts = AnalyzeOptions {
+                ordering: ordering.clone(),
+                metis: MetisOptions { nseps },
+            };
+            let mut solver = SparseLDLT::analyze_with_matrix(&a, &opts).expect("analyze");
+            solver
+                .factor(&a, &FactorOptions::default())
+                .expect("factor");
+            let mut mem = MemBuffer::new(solver.solve_scratch(1));
+            let x = solver
+                .solve(&b, MemStack::new(&mut mem), Par::Seq)
+                .expect("solve");
+            let be = sparse_backward_error(&a, &x, &b);
+            assert!(
+                be < 1e-12,
+                "{ordering:?} nseps={nseps}: backward error {be:.2e}"
+            );
+            trees.push(front_sizes(&solver));
+        }
+        assert_ne!(
+            trees[0], trees[1],
+            "{ordering:?}: nseps did not reach METIS"
+        );
+    }
+}
+
+#[test]
+fn test_metis_nseps_symbolic_analyze() {
+    // analyze() on the pattern alone takes the same METIS options.
+    let a = grid_matrix(80);
+    let mut trees = Vec::new();
+    for nseps in [1, 3] {
+        let opts = AnalyzeOptions {
+            ordering: OrderingStrategy::Metis,
+            metis: MetisOptions { nseps },
+        };
+        let mut solver = SparseLDLT::<f64>::analyze(a.symbolic(), &opts).expect("analyze");
+        solver
+            .factor(&a, &FactorOptions::default())
+            .expect("factor");
+        trees.push(front_sizes(&solver));
+    }
+    assert_ne!(trees[0], trees[1]);
+}
+
+#[test]
+fn test_metis_nseps_solve_full() {
+    let a = grid_matrix(80);
+    let n = a.nrows();
+    let b = Col::from_fn(n, |i| ((i + 1) as f64).cos());
+    let opts = SolverOptions {
+        metis: MetisOptions { nseps: 3 },
+        ..SolverOptions::default()
+    };
+    let x = SparseLDLT::solve_full(&a, &b, &opts).expect("solve_full");
+    let be = sparse_backward_error(&a, &x, &b);
+    assert!(be < 1e-12, "backward error {be:.2e}");
 }

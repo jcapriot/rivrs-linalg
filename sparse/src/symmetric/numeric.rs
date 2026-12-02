@@ -4662,6 +4662,7 @@ mod tests {
                 &a,
                 &AnalyzeOptions {
                     ordering: OrderingStrategy::Metis,
+                    ..AnalyzeOptions::default()
                 },
             )
             .expect("analyze");

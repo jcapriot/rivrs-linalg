@@ -49,6 +49,7 @@ fn main() {
     let a0 = build_matrix(0.0);
     let analyze_opts = AnalyzeOptions {
         ordering: OrderingStrategy::Amd,
+        ..AnalyzeOptions::default()
     };
     let mut solver =
         SparseLDLT::analyze_with_matrix(&a0, &analyze_opts).expect("symbolic analysis");

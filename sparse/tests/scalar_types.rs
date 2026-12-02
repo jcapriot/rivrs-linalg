@@ -177,8 +177,14 @@ fn solve_ones<T: Scalar>(
     let n = a.nrows();
     let ones = Col::<T>::from_fn(n, |_| T::one());
     let b = matvec(a, &ones);
-    let mut solver =
-        SparseLDLT::analyze_with_matrix(a, &AnalyzeOptions { ordering }).expect("analyze");
+    let mut solver = SparseLDLT::analyze_with_matrix(
+        a,
+        &AnalyzeOptions {
+            ordering,
+            ..AnalyzeOptions::default()
+        },
+    )
+    .expect("analyze");
     solver
         .factor(
             a,
@@ -457,6 +463,7 @@ fn solve_ones_pivoting<T: Scalar>(
         a,
         &AnalyzeOptions {
             ordering: OrderingStrategy::Metis,
+            ..AnalyzeOptions::default()
         },
     )?;
     solver.factor(

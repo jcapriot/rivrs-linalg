@@ -26,7 +26,7 @@ use super::numeric::{AptpNumeric, FactorizationStats};
 use super::solve::{aptp_solve_mat, aptp_solve_scratch};
 use super::symbolic::AptpSymbolic;
 use crate::error::SparseError;
-use crate::ordering::{match_order_metis, metis_ordering};
+use crate::ordering::{MetisOptions, match_order_metis_with, metis_ordering_with};
 use crate::scalar::{Scalar, to_f64};
 
 /// Fill-reducing ordering strategy.
@@ -58,12 +58,18 @@ pub enum OrderingStrategy {
 pub struct AnalyzeOptions {
     /// Fill-reducing ordering strategy.
     pub ordering: OrderingStrategy,
+    /// Options for the METIS call made by [`OrderingStrategy::Metis`] and
+    /// [`OrderingStrategy::MatchOrderMetis`]; ignored by the other orderings.
+    /// Default: METIS's own defaults. See [`MetisOptions::nseps`] for trading
+    /// analysis time for a cheaper factorization.
+    pub metis: MetisOptions,
 }
 
 impl Default for AnalyzeOptions {
     fn default() -> Self {
         Self {
             ordering: OrderingStrategy::MatchOrderMetis,
+            metis: MetisOptions::default(),
         }
     }
 }
@@ -150,6 +156,8 @@ impl Default for FactorOptions {
 pub struct SolverOptions {
     /// Fill-reducing ordering strategy.
     pub ordering: OrderingStrategy,
+    /// METIS options. See [`AnalyzeOptions::metis`].
+    pub metis: MetisOptions,
     /// APTP pivot threshold. Default: 0.01.
     pub threshold: f64,
     /// Fallback strategy. Default: BunchKaufman.
@@ -174,6 +182,7 @@ impl Default for SolverOptions {
     fn default() -> Self {
         Self {
             ordering: OrderingStrategy::MatchOrderMetis,
+            metis: MetisOptions::default(),
             threshold: 0.01,
             fallback: AptpFallback::BunchKaufman,
             par: Par::Seq,
@@ -276,7 +285,7 @@ impl<T: Scalar> SparseLDLT<T> {
                         }
                     })?;
 
-                let perm = metis_ordering(dummy_matrix.symbolic())?;
+                let perm = metis_ordering_with(dummy_matrix.symbolic(), &options.metis)?;
                 let symbolic =
                     AptpSymbolic::analyze(matrix, SymmetricOrdering::Custom(perm.as_ref()))?;
                 Ok(Self::new_with_cached_perm(symbolic, None))
@@ -309,7 +318,7 @@ impl<T: Scalar> SparseLDLT<T> {
             OrderingStrategy::MatchOrderMetis => {
                 // MC64 takes logarithms of |a_ij|, so it always runs in f64 on
                 // |A| (for f64 input that is the same matching as on A).
-                let result = match_order_metis(&magnitude_matrix(matrix)?)?;
+                let result = match_order_metis_with(&magnitude_matrix(matrix)?, &options.metis)?;
                 let ordering_perm = result.ordering;
                 let symbolic = AptpSymbolic::analyze(
                     matrix.symbolic(),
@@ -636,6 +645,7 @@ impl<T: Scalar> SparseLDLT<T> {
     ) -> Result<Col<T>, SparseError> {
         let analyze_opts = AnalyzeOptions {
             ordering: options.ordering.clone(),
+            metis: options.metis,
         };
         let factor_opts = FactorOptions {
             threshold: options.threshold,

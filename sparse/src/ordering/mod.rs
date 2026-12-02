@@ -3,6 +3,7 @@
 //! This module provides reusable ordering and scaling algorithms for sparse matrices:
 //!
 //! - [`metis_ordering()`] — METIS nested dissection ordering
+//!   ([`metis_ordering_with()`] takes [`MetisOptions`])
 //! - [`mc64_matching()`] — MC64 weighted bipartite matching and symmetric scaling
 //! - [`match_order_metis()`] — Combined MC64 matching + METIS ordering pipeline
 //! - [`perm_from_forward()`] — Construct faer `Perm<usize>` from a forward permutation array
@@ -25,5 +26,8 @@ mod metis;
 mod perm;
 
 pub use matching::{Mc64Job, Mc64Result, mc64_matching};
-pub use metis::{MatchOrderResult, match_order_metis, metis_ordering};
+pub use metis::{
+    MatchOrderResult, MetisOptions, match_order_metis, match_order_metis_with, metis_ordering,
+    metis_ordering_with,
+};
 pub use perm::perm_from_forward;

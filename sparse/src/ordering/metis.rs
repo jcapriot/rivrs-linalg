@@ -34,6 +34,47 @@ use faer::sparse::{SparseColMat, SymbolicSparseColMatRef};
 use super::matching::{Mc64Job, mc64_matching};
 use crate::error::SparseError;
 
+/// Tuning options for the METIS nested dissection call.
+///
+/// The defaults match METIS's own (`METIS_SetDefaultOptions`).
+///
+/// # Example
+///
+/// ```
+/// use rivrs_sparse::ordering::{MetisOptions, metis_ordering_with};
+/// use faer::sparse::{SparseColMat, Triplet};
+///
+/// let triplets = vec![
+///     Triplet::new(0, 0, 4.0),
+///     Triplet::new(0, 1, 1.0),
+///     Triplet::new(1, 0, 1.0),
+///     Triplet::new(1, 1, 4.0),
+/// ];
+/// let matrix = SparseColMat::try_new_from_triplets(2, 2, &triplets).unwrap();
+/// let perm = metis_ordering_with(matrix.symbolic(), &MetisOptions { nseps: 3 }).unwrap();
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetisOptions {
+    /// Number of separators METIS computes at each level of the nested
+    /// dissection, keeping the best one (`METIS_OPTION_NSEPS`). Default: 1.
+    ///
+    /// Larger values usually give orderings with less fill and fewer
+    /// factorization flops, at the cost of a slower ordering: each level does
+    /// roughly `nseps` times the separator work. On a 3D complex-symmetric
+    /// FDEM problem (n = 1M), `nseps = 3` cut the factorization flops by
+    /// about 5% and the 8-thread factor time by about 4%, while analysis went
+    /// from 9 s to 17 s. It pays off when one analysis is reused for many
+    /// factorizations (several frequencies, time steps or Newton iterations
+    /// on a fixed pattern). Values below 1 are treated as 1.
+    pub nseps: usize,
+}
+
+impl Default for MetisOptions {
+    fn default() -> Self {
+        Self { nseps: 1 }
+    }
+}
+
 /// Result of the combined matching-ordering pipeline.
 ///
 /// Contains both the fill-reducing ordering (for symbolic analysis) and
@@ -118,6 +159,21 @@ pub struct MatchOrderResult {
 pub fn match_order_metis(
     matrix: &SparseColMat<usize, f64>,
 ) -> Result<MatchOrderResult, SparseError> {
+    match_order_metis_with(matrix, &MetisOptions::default())
+}
+
+/// [`match_order_metis`] with explicit METIS options.
+///
+/// The MC64 matching and scaling don't depend on `options`; only the METIS
+/// call on the condensed graph does.
+///
+/// # Errors
+///
+/// Same as [`match_order_metis`].
+pub fn match_order_metis_with(
+    matrix: &SparseColMat<usize, f64>,
+    options: &MetisOptions,
+) -> Result<MatchOrderResult, SparseError> {
     let n = matrix.nrows();
 
     // Trivial case: dim 0 or 1 — return identity ordering with empty matching info
@@ -159,7 +215,7 @@ pub fn match_order_metis(
         }
 
         // METIS iperm: iperm[old_idx] = new_pos (this is the "order" we need)
-        let (_perm, iperm) = call_metis_node_nd(cdim, &mut xadj, &mut adjncy)?;
+        let (_perm, iperm) = call_metis_node_nd(cdim, &mut xadj, &mut adjncy, options)?;
         iperm
     };
 
@@ -231,6 +287,19 @@ pub fn match_order_metis(
 pub fn metis_ordering(
     matrix: SymbolicSparseColMatRef<'_, usize>,
 ) -> Result<Perm<usize>, SparseError> {
+    metis_ordering_with(matrix, &MetisOptions::default())
+}
+
+/// [`metis_ordering`] with explicit METIS options, for example several
+/// separators per level (see [`MetisOptions::nseps`]).
+///
+/// # Errors
+///
+/// Same as [`metis_ordering`].
+pub fn metis_ordering_with(
+    matrix: SymbolicSparseColMatRef<'_, usize>,
+    options: &MetisOptions,
+) -> Result<Perm<usize>, SparseError> {
     let n = matrix.nrows();
 
     // Validate dimension fits in i32 (METIS uses idx_t = i32).
@@ -260,7 +329,7 @@ pub fn metis_ordering(
     // Call METIS_NodeND via shared helper.
     // METIS perm[new_pos] = old_idx  → faer forward array
     // METIS iperm[old_idx] = new_pos → faer inverse array
-    let (perm_i32, iperm_i32) = call_metis_node_nd(n, &mut xadj, &mut adjncy)?;
+    let (perm_i32, iperm_i32) = call_metis_node_nd(n, &mut xadj, &mut adjncy, options)?;
 
     let fwd: Box<[usize]> = perm_i32.iter().map(|&v| v as usize).collect();
     let inv: Box<[usize]> = iperm_i32.iter().map(|&v| v as usize).collect();
@@ -560,6 +629,7 @@ fn call_metis_node_nd(
     n: usize,
     xadj: &mut [i32],
     adjncy: &mut [i32],
+    metis_options: &MetisOptions,
 ) -> Result<(Vec<i32>, Vec<i32>), SparseError> {
     // METIS keeps process-global state (its random number generator), so
     // concurrent calls race: orderings differ from run to run and the C code
@@ -575,6 +645,8 @@ fn call_metis_node_nd(
         metis_sys::METIS_SetDefaultOptions(options.as_mut_ptr());
     }
     options[metis_sys::moptions_et_METIS_OPTION_NUMBERING as usize] = 0;
+    let nseps = metis_options.nseps.clamp(1, i32::MAX as usize) as i32;
+    options[metis_sys::moptions_et_METIS_OPTION_NSEPS as usize] = nseps;
 
     let mut nvtxs = n as i32;
     let mut perm_i32 = vec![0i32; n];
@@ -1459,5 +1531,83 @@ mod tests {
             seen[v] = true;
         }
         assert!(seen.iter().all(|&s| s));
+    }
+
+    // ---- MetisOptions ----
+
+    /// Helper: k×k 5-point grid Laplacian, full symmetric storage.
+    fn make_grid(k: usize) -> SparseColMat<usize, f64> {
+        let n = k * k;
+        let mut triplets = Vec::new();
+        for r in 0..k {
+            for c in 0..k {
+                let i = r * k + c;
+                triplets.push(Triplet::new(i, i, 4.0));
+                if c + 1 < k {
+                    triplets.push(Triplet::new(i, i + 1, -1.0));
+                    triplets.push(Triplet::new(i + 1, i, -1.0));
+                }
+                if r + 1 < k {
+                    triplets.push(Triplet::new(i, i + k, -1.0));
+                    triplets.push(Triplet::new(i + k, i, -1.0));
+                }
+            }
+        }
+        SparseColMat::try_new_from_triplets(n, n, &triplets).unwrap()
+    }
+
+    fn fwd(perm: &Perm<usize>) -> Vec<usize> {
+        perm.as_ref().arrays().0.to_vec()
+    }
+
+    fn assert_valid_perm(fwd: &[usize]) {
+        let mut seen = vec![false; fwd.len()];
+        for &v in fwd {
+            assert!(!seen[v], "index {v} appears twice");
+            seen[v] = true;
+        }
+    }
+
+    #[test]
+    fn test_metis_options_default_is_one_separator() {
+        assert_eq!(MetisOptions::default().nseps, 1);
+    }
+
+    #[test]
+    fn test_metis_nseps_one_and_zero_match_default() {
+        let a = make_grid(30);
+        let base = fwd(&metis_ordering(a.symbolic()).unwrap());
+        for nseps in [0, 1] {
+            let p = metis_ordering_with(a.symbolic(), &MetisOptions { nseps }).unwrap();
+            assert_eq!(fwd(&p), base, "nseps = {nseps}");
+        }
+    }
+
+    #[test]
+    fn test_metis_nseps_reaches_metis() {
+        // METIS is deterministic for a fixed seed, so a different ordering
+        // here means the option was passed through. The grid has to be big
+        // enough (a few thousand vertices) for METIS to try more than one
+        // separator.
+        let a = make_grid(80);
+        let base = fwd(&metis_ordering(a.symbolic()).unwrap());
+        let p = fwd(&metis_ordering_with(a.symbolic(), &MetisOptions { nseps: 3 }).unwrap());
+        assert_valid_perm(&p);
+        assert_ne!(p, base);
+    }
+
+    #[test]
+    fn test_match_order_metis_nseps() {
+        let a = make_grid(80);
+        let base = match_order_metis(&a).unwrap();
+        let one = match_order_metis_with(&a, &MetisOptions { nseps: 1 }).unwrap();
+        assert_eq!(fwd(&one.ordering), fwd(&base.ordering));
+        assert_eq!(one.scaling, base.scaling);
+        let three = match_order_metis_with(&a, &MetisOptions { nseps: 3 }).unwrap();
+        let p = fwd(&three.ordering);
+        assert_valid_perm(&p);
+        assert_ne!(p, fwd(&base.ordering));
+        // The matching and scaling don't depend on the METIS options.
+        assert_eq!(three.scaling, base.scaling);
     }
 }
