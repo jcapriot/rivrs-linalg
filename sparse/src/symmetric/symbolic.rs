@@ -32,91 +32,64 @@ use faer::sparse::linalg::cholesky::{
     CholeskySymbolicParams, SymbolicCholesky, SymbolicCholeskyRaw, SymmetricOrdering,
     factorize_symbolic_cholesky,
 };
-use faer::sparse::{SparseColMat, SymbolicSparseColMatRef, Triplet};
+use faer::sparse::{SymbolicSparseColMat, SymbolicSparseColMatRef};
 
 use crate::error::SparseError;
 
-/// Build the permuted upper-triangular symbolic structure P^T A P.
+/// Build the upper triangle of the permuted pattern P^T A P.
 ///
-/// For each column `j_new` in the permuted matrix, the original column is `perm_fwd[j_new]`.
-/// Row `i` in the original becomes `perm_inv[i]` in the permuted matrix.
-/// Only entries where `permuted_row <= j_new` (upper triangle) are kept.
+/// Reads the upper triangle of `matrix` (entries `(i, j)` with `i <= j`), the
+/// same part faer's symbolic Cholesky reads with `Side::Upper`, so full
+/// symmetric and upper-triangle-only storage give the same result. Entry
+/// `(i, j)` lands at `(min(p_i, p_j), max(p_i, p_j))` with `p = perm_inv`.
 ///
-/// Returns a `SparseColMat<usize, f64>` with dummy 1.0 values — only the symbolic
-/// structure matters for downstream use in `prefactorize_symbolic_cholesky`.
+/// Row indices are not sorted within a column. `prefactorize_symbolic_cholesky`
+/// does not need them sorted (faer passes it the unsorted output of its own
+/// permutation step), and skipping the sort keeps this pass to two sweeps
+/// over the entries.
 ///
 /// # Arguments
 ///
 /// * `matrix` — Symbolic CSC sparsity pattern of the original matrix.
-/// * `perm_fwd` — Forward permutation: `perm_fwd[new_index] = old_index`.
 /// * `perm_inv` — Inverse permutation: `perm_inv[old_index] = new_index`.
 ///
 /// Reference: Gilbert et al. (1992), Section 3.3 for permuted structure computation.
 pub(crate) fn permute_symbolic_upper_triangle(
     matrix: SymbolicSparseColMatRef<'_, usize>,
-    perm_fwd: &[usize],
     perm_inv: &[usize],
-) -> Result<SparseColMat<usize, f64>, SparseError> {
+) -> SymbolicSparseColMat<usize> {
     let n = matrix.nrows();
-    let col_ptrs = matrix.col_ptr();
-    let row_indices = matrix.row_idx();
 
-    // Count nonzeros per column in the permuted upper triangle
-    let mut permuted_col_nnz = vec![0usize; n];
-    for j_new in 0..n {
-        let j_orig = perm_fwd[j_new];
-        let start = col_ptrs[j_orig];
-        let end = col_ptrs[j_orig + 1];
-        for &i_orig in &row_indices[start..end] {
-            let i_new = perm_inv[i_orig];
-            if i_new <= j_new {
-                // Upper triangle: row <= col
-                permuted_col_nnz[j_new] += 1;
+    // Count entries per permuted column.
+    let mut col_ptr = vec![0usize; n + 1];
+    for j in 0..n {
+        let pj = perm_inv[j];
+        for &i in matrix.row_idx_of_col_raw(j) {
+            if i <= j {
+                col_ptr[perm_inv[i].max(pj) + 1] += 1;
+            }
+        }
+    }
+    for j in 0..n {
+        col_ptr[j + 1] += col_ptr[j];
+    }
+
+    // Scatter the row indices.
+    let mut next = col_ptr[..n].to_vec();
+    let mut row_idx = vec![0usize; col_ptr[n]];
+    for j in 0..n {
+        let pj = perm_inv[j];
+        for &i in matrix.row_idx_of_col_raw(j) {
+            if i <= j {
+                let pi = perm_inv[i];
+                let (r, c) = if pi <= pj { (pi, pj) } else { (pj, pi) };
+                row_idx[next[c]] = r;
+                next[c] += 1;
             }
         }
     }
 
-    // Build CSC column pointers
-    let mut permuted_col_ptrs = vec![0usize; n + 1];
-    for j in 0..n {
-        permuted_col_ptrs[j + 1] = permuted_col_ptrs[j] + permuted_col_nnz[j];
-    }
-    let total_nnz = permuted_col_ptrs[n];
-
-    // Fill row indices (sorted within each column)
-    let mut permuted_row_indices = vec![0usize; total_nnz];
-    let mut write_pos = permuted_col_ptrs.clone();
-    for j_new in 0..n {
-        let j_orig = perm_fwd[j_new];
-        let start = col_ptrs[j_orig];
-        let end = col_ptrs[j_orig + 1];
-        for &i_orig in &row_indices[start..end] {
-            let i_new = perm_inv[i_orig];
-            if i_new <= j_new {
-                permuted_row_indices[write_pos[j_new]] = i_new;
-                write_pos[j_new] += 1;
-            }
-        }
-        // Sort row indices within this column for CSC validity
-        let col_start = permuted_col_ptrs[j_new];
-        let col_end = permuted_col_ptrs[j_new + 1];
-        permuted_row_indices[col_start..col_end].sort_unstable();
-    }
-
-    // Build a SparseColMat from the permuted structure (using dummy f64 values).
-    let mut triplets = Vec::with_capacity(total_nnz);
-    for j in 0..n {
-        let start = permuted_col_ptrs[j];
-        let end = permuted_col_ptrs[j + 1];
-        for &row in &permuted_row_indices[start..end] {
-            triplets.push(Triplet::new(row, j, 1.0f64));
-        }
-    }
-    SparseColMat::<usize, f64>::try_new_from_triplets(n, n, &triplets).map_err(|e| {
-        SparseError::AnalysisFailure {
-            reason: format!("Failed to construct permuted symbolic structure: {}", e),
-        }
-    })
+    SymbolicSparseColMat::new_unsorted_checked(n, n, col_ptr, None, row_idx)
 }
 
 /// Symbolic analysis result for APTP factorization.
@@ -311,49 +284,39 @@ impl AptpSymbolic {
 
     /// Compute the elimination tree and column counts on the permuted matrix structure.
     ///
-    /// Extracts the permutation from the inner `SymbolicCholesky`, delegates to
-    /// [`permute_symbolic_upper_triangle`] to build P^T A P, then calls
-    /// `prefactorize_symbolic_cholesky` to obtain the etree parent pointers and
-    /// column counts.
-    ///
-    /// # Optimization notes
-    ///
-    /// The triplet round-trip (CSC → triplets → SparseColMat → internal CSC) allocates
-    /// the permuted structure data ~3 times. When the permutation is identity, we could
-    /// short-circuit and call `prefactorize_symbolic_cholesky` directly on the original
-    /// matrix. Currently acceptable: O(nnz · α(n)) `prefactorize` cost is negligible
-    /// compared to the full symbolic factorization.
+    /// Builds the upper triangle of P^T A P with [`permute_symbolic_upper_triangle`]
+    /// and calls `prefactorize_symbolic_cholesky` on it to get the etree parent
+    /// pointers and column counts. faer computes the same two arrays inside
+    /// `factorize_symbolic_cholesky` but does not return them, so this repeats
+    /// that step (two sweeps over the entries plus the O(nnz · α(n)) pass).
     fn compute_permuted_etree_and_col_counts(
         matrix: SymbolicSparseColMatRef<'_, usize>,
         inner: &SymbolicCholesky<usize>,
     ) -> Result<(Vec<isize>, Vec<usize>), SparseError> {
         let n = matrix.nrows();
 
-        // Extract permutation arrays (or identity if no permutation).
-        let (perm_fwd, perm_inv) = if let Some(perm) = inner.perm() {
-            let (fwd, inv) = perm.arrays();
-            (fwd.to_vec(), inv.to_vec())
-        } else {
-            let id: Vec<usize> = (0..n).collect();
-            (id.clone(), id)
+        let identity: Vec<usize>;
+        let perm_inv: &[usize] = match inner.perm() {
+            Some(perm) => perm.arrays().1,
+            None => {
+                identity = (0..n).collect();
+                &identity
+            }
         };
+        let permuted = permute_symbolic_upper_triangle(matrix, perm_inv);
 
-        // Build the permuted upper-triangular symbolic structure P^T A P.
-        let permuted_symbolic = permute_symbolic_upper_triangle(matrix, &perm_fwd, &perm_inv)?;
-
-        // Call prefactorize_symbolic_cholesky on the permuted structure
         let mut etree_buf = vec![0isize; n];
         let mut col_counts_buf = vec![0usize; n];
 
         let scratch_req =
-            prefactorize_symbolic_cholesky_scratch::<usize>(n, permuted_symbolic.compute_nnz());
+            prefactorize_symbolic_cholesky_scratch::<usize>(n, permuted.row_idx().len());
         let mut mem = faer::dyn_stack::MemBuffer::new(scratch_req);
         let stack = MemStack::new(&mut mem);
 
         let _etree_ref = prefactorize_symbolic_cholesky(
             &mut etree_buf,
             &mut col_counts_buf,
-            permuted_symbolic.symbolic(),
+            permuted.as_ref(),
             stack,
         );
 
@@ -627,6 +590,7 @@ impl AptpSymbolic {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use faer::sparse::{SparseColMat, Triplet};
 
     /// Helper: create a 1×1 sparse matrix with a single diagonal entry.
     fn make_1x1() -> SparseColMat<usize, f64> {
@@ -1187,24 +1151,68 @@ mod tests {
         assert!(display.contains("Avg col count:"));
     }
 
+    // ---- upper-triangle input ----
+
+    /// The etree and column counts read the upper triangle of the input, the
+    /// same way faer's symbolic Cholesky does, so storing only the upper
+    /// triangle gives the same result as full storage. A permutation that
+    /// moves upper entries below the diagonal used to drop them.
+    #[test]
+    fn test_upper_only_input_matches_full() {
+        let n = 6;
+        let edges = [(0, 3), (1, 4), (2, 5), (0, 5), (1, 2)];
+        let mut full = Vec::new();
+        let mut upper = Vec::new();
+        for i in 0..n {
+            full.push(Triplet::new(i, i, 4.0));
+            upper.push(Triplet::new(i, i, 4.0));
+        }
+        for &(i, j) in &edges {
+            full.push(Triplet::new(i, j, 1.0));
+            full.push(Triplet::new(j, i, 1.0));
+            upper.push(Triplet::new(i, j, 1.0));
+        }
+        let a_full = SparseColMat::<usize, f64>::try_new_from_triplets(n, n, &full).unwrap();
+        let a_up = SparseColMat::<usize, f64>::try_new_from_triplets(n, n, &upper).unwrap();
+        let rev: Vec<usize> = (0..n).rev().collect();
+        let perms = [(0..n).collect::<Vec<_>>(), rev, vec![3, 0, 5, 1, 4, 2]];
+        for fwd in perms {
+            let mut inv = vec![0; n];
+            for (new, &old) in fwd.iter().enumerate() {
+                inv[old] = new;
+            }
+            let perm = faer::perm::Perm::new_checked(fwd.clone().into(), inv.into(), n);
+            let s_full =
+                AptpSymbolic::analyze(a_full.symbolic(), SymmetricOrdering::Custom(perm.as_ref()))
+                    .unwrap();
+            let s_up =
+                AptpSymbolic::analyze(a_up.symbolic(), SymmetricOrdering::Custom(perm.as_ref()))
+                    .unwrap();
+            assert_eq!(s_full.etree(), s_up.etree(), "perm {fwd:?}");
+            assert_eq!(s_full.col_counts(), s_up.col_counts(), "perm {fwd:?}");
+            let total: usize = s_full.col_counts().iter().sum();
+            assert_eq!(total, s_full.predicted_nnz(), "perm {fwd:?}");
+        }
+    }
+
     // ---- permute_symbolic_upper_triangle tests ----
 
-    /// Extract CSC col_ptrs and sorted row indices from a SparseColMat for assertion.
-    fn extract_csc_structure(mat: &SparseColMat<usize, f64>) -> (Vec<usize>, Vec<usize>) {
-        let sym = mat.symbolic();
+    /// CSC col_ptrs and row indices (sorted within each column) for assertion.
+    fn extract_csc_structure(sym: &SymbolicSparseColMat<usize>) -> (Vec<usize>, Vec<usize>) {
         let col_ptrs: Vec<usize> = sym.col_ptr().to_vec();
-        let row_indices: Vec<usize> = sym.row_idx().to_vec();
+        let mut row_indices: Vec<usize> = sym.row_idx().to_vec();
+        for j in 0..sym.ncols() {
+            row_indices[col_ptrs[j]..col_ptrs[j + 1]].sort_unstable();
+        }
         (col_ptrs, row_indices)
     }
 
     #[test]
     fn test_permute_identity() {
         let matrix = make_arrow(5);
-        let perm_fwd: Vec<usize> = (0..5).collect();
         let perm_inv: Vec<usize> = (0..5).collect();
 
-        let permuted = permute_symbolic_upper_triangle(matrix.symbolic(), &perm_fwd, &perm_inv)
-            .expect("permute should succeed");
+        let permuted = permute_symbolic_upper_triangle(matrix.symbolic(), &perm_inv);
 
         // Identity permutation: permuted upper triangle == original upper triangle.
         // Arrow(5) upper triangle: diagonal (5 entries) + first row off-diagonal (4 entries) = 9
@@ -1224,12 +1232,10 @@ mod tests {
     #[test]
     fn test_permute_reverse_arrow() {
         let matrix = make_arrow(5);
-        // Reverse: perm_fwd = [4,3,2,1,0], perm_inv = [4,3,2,1,0]
-        let perm_fwd: Vec<usize> = (0..5).rev().collect();
+        // Reverse: perm_inv = [4,3,2,1,0] (self-inverse)
         let perm_inv: Vec<usize> = (0..5).rev().collect();
 
-        let permuted = permute_symbolic_upper_triangle(matrix.symbolic(), &perm_fwd, &perm_inv)
-            .expect("permute should succeed");
+        let permuted = permute_symbolic_upper_triangle(matrix.symbolic(), &perm_inv);
 
         let (col_ptrs, row_indices) = extract_csc_structure(&permuted);
         let total_nnz: usize = col_ptrs.last().copied().unwrap_or(0);
@@ -1249,12 +1255,10 @@ mod tests {
     #[test]
     fn test_permute_swap_tridiag() {
         let matrix = make_tridiagonal(4);
-        // Pair-swap: [1,0,3,2]
-        let perm_fwd: Vec<usize> = vec![1, 0, 3, 2];
-        let perm_inv: Vec<usize> = vec![1, 0, 3, 2]; // self-inverse
+        // Pair-swap: [1,0,3,2] (self-inverse)
+        let perm_inv: Vec<usize> = vec![1, 0, 3, 2];
 
-        let permuted = permute_symbolic_upper_triangle(matrix.symbolic(), &perm_fwd, &perm_inv)
-            .expect("permute should succeed");
+        let permuted = permute_symbolic_upper_triangle(matrix.symbolic(), &perm_inv);
 
         let (col_ptrs, row_indices) = extract_csc_structure(&permuted);
         let total_nnz: usize = col_ptrs.last().copied().unwrap_or(0);
@@ -1293,8 +1297,7 @@ mod tests {
             perm_inv[old] = new;
         }
 
-        let permuted = permute_symbolic_upper_triangle(matrix.symbolic(), &perm_fwd, &perm_inv)
-            .expect("permute should succeed");
+        let permuted = permute_symbolic_upper_triangle(matrix.symbolic(), &perm_inv);
 
         let (col_ptrs, row_indices) = extract_csc_structure(&permuted);
         let total_nnz: usize = col_ptrs.last().copied().unwrap_or(0);

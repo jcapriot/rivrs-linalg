@@ -261,31 +261,13 @@ impl<T: Scalar> SparseLDLT<T> {
         matrix: SymbolicSparseColMatRef<'_, usize>,
         options: &AnalyzeOptions,
     ) -> Result<Self, SparseError> {
-        let n = matrix.nrows();
-
         match &options.ordering {
             OrderingStrategy::Amd => {
                 let symbolic = AptpSymbolic::analyze(matrix, SymmetricOrdering::Amd)?;
                 Ok(Self::new_with_cached_perm(symbolic, None))
             }
             OrderingStrategy::Metis => {
-                // Build a dummy matrix for METIS (needs SymbolicSparseColMatRef)
-                let col_ptrs = matrix.col_ptr();
-                let row_indices = matrix.row_idx();
-                let mut triplets = Vec::new();
-                for j in 0..n {
-                    for &i in &row_indices[col_ptrs[j]..col_ptrs[j + 1]] {
-                        triplets.push(faer::sparse::Triplet::new(i, j, 1.0f64));
-                    }
-                }
-                let dummy_matrix =
-                    SparseColMat::try_new_from_triplets(n, n, &triplets).map_err(|e| {
-                        SparseError::AnalysisFailure {
-                            reason: format!("Failed to construct matrix for METIS ordering: {}", e),
-                        }
-                    })?;
-
-                let perm = metis_ordering_with(dummy_matrix.symbolic(), &options.metis)?;
+                let perm = metis_ordering_with(matrix, &options.metis)?;
                 let symbolic =
                     AptpSymbolic::analyze(matrix, SymmetricOrdering::Custom(perm.as_ref()))?;
                 Ok(Self::new_with_cached_perm(symbolic, None))

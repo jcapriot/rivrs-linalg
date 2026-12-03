@@ -706,59 +706,71 @@ fn call_metis_node_nd(
 fn extract_adjacency(
     matrix: SymbolicSparseColMatRef<'_, usize>,
 ) -> Result<(Vec<i32>, Vec<i32>), SparseError> {
+    // Callers check n <= i32::MAX, so every vertex index fits in i32.
     let n = matrix.nrows();
-    let col_ptrs = matrix.col_ptr();
-    let row_indices = matrix.row_idx();
 
-    // Step 1: Build a symmetric neighbor set for each vertex, excluding diagonal.
-    // Use Vec<Vec<usize>> rather than HashSet; sorted and deduped in step 2.
-    let mut neighbors: Vec<Vec<usize>> = vec![Vec::new(); n];
-
-    // The CSC structure gives us column j's row indices.
-    // For symmetric adjacency, entry (i, j) with i != j means both i→j and j→i.
+    // Pass 1: an upper bound on each vertex's degree. Every off-diagonal entry
+    // adds one neighbor to both of its vertices; with full symmetric storage
+    // each edge is seen twice and the duplicates are removed below.
+    let mut start = vec![0usize; n + 1];
     for j in 0..n {
-        let start = col_ptrs[j];
-        let end = col_ptrs[j + 1];
-        for &i in &row_indices[start..end] {
+        for &i in matrix.row_idx_of_col_raw(j) {
             if i != j {
-                neighbors[j].push(i);
-                neighbors[i].push(j);
+                start[i + 1] += 1;
+                start[j + 1] += 1;
             }
         }
     }
-
-    // Step 2: Sort and deduplicate each neighbor list.
-    for nbrs in &mut neighbors {
-        nbrs.sort_unstable();
-        nbrs.dedup();
+    for v in 0..n {
+        start[v + 1] += start[v];
     }
 
-    // Step 3: Validate total edge count fits in i32.
-    let total_edges: usize = neighbors.iter().map(|v| v.len()).sum();
-    if total_edges > i32::MAX as usize {
-        return Err(SparseError::InvalidInput {
-            reason: format!(
-                "Total adjacency entries {} exceeds i32::MAX ({}); METIS requires 32-bit indices",
-                total_edges,
-                i32::MAX
-            ),
-        });
+    // Pass 2: scatter both directions of every edge into one buffer.
+    let mut next = start[..n].to_vec();
+    let mut buf = vec![0i32; start[n]];
+    for j in 0..n {
+        for &i in matrix.row_idx_of_col_raw(j) {
+            if i != j {
+                buf[next[j]] = i as i32;
+                next[j] += 1;
+                buf[next[i]] = j as i32;
+                next[i] += 1;
+            }
+        }
     }
+    drop(next);
 
-    // Step 4: Build CSR arrays (xadj, adjncy) with i32 indices.
+    // Sort and deduplicate each list, compacting in place. The write cursor
+    // never passes the read cursor, so the unread part of a list is intact.
     let mut xadj = Vec::with_capacity(n + 1);
     xadj.push(0i32);
-
-    let mut adjncy = Vec::with_capacity(total_edges);
-
-    for nbrs in &neighbors {
-        for &neighbor in nbrs {
-            adjncy.push(neighbor as i32);
+    let mut w = 0usize;
+    for v in 0..n {
+        let (lo, hi) = (start[v], start[v + 1]);
+        buf[lo..hi].sort_unstable();
+        let mut last = -1i32;
+        for k in lo..hi {
+            let x = buf[k];
+            if x != last {
+                buf[w] = x;
+                w += 1;
+                last = x;
+            }
         }
-        xadj.push(adjncy.len() as i32);
+        if w > i32::MAX as usize {
+            return Err(SparseError::InvalidInput {
+                reason: format!(
+                    "Total adjacency entries exceed i32::MAX ({}); METIS requires 32-bit indices",
+                    i32::MAX
+                ),
+            });
+        }
+        xadj.push(w as i32);
     }
+    buf.truncate(w);
+    buf.shrink_to_fit();
 
-    Ok((xadj, adjncy))
+    Ok((xadj, buf))
 }
 
 #[cfg(test)]
@@ -1531,6 +1543,64 @@ mod tests {
             seen[v] = true;
         }
         assert!(seen.iter().all(|&s| s));
+    }
+
+    /// `extract_adjacency` must give exactly the sorted, deduplicated
+    /// neighbor lists, since METIS's result depends on neighbor order.
+    #[test]
+    fn test_adjacency_matches_reference() {
+        use std::collections::BTreeSet;
+        let n = 300;
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut pairs = Vec::new();
+        for _ in 0..2000 {
+            let i = (next() % n as u64) as usize;
+            let j = (next() % n as u64) as usize;
+            pairs.push((i, j));
+        }
+        for storage in ["full", "upper", "lower"] {
+            let mut trip = Vec::new();
+            for i in 0..n {
+                if i % 7 != 0 {
+                    trip.push(Triplet::new(i, i, 1.0));
+                }
+            }
+            for &(i, j) in &pairs {
+                if i == j {
+                    continue;
+                }
+                let (lo, hi) = (i.min(j), i.max(j));
+                match storage {
+                    "full" => {
+                        trip.push(Triplet::new(lo, hi, 1.0));
+                        trip.push(Triplet::new(hi, lo, 1.0));
+                    }
+                    "upper" => trip.push(Triplet::new(lo, hi, 1.0)),
+                    _ => trip.push(Triplet::new(hi, lo, 1.0)),
+                }
+            }
+            let a = SparseColMat::<usize, f64>::try_new_from_triplets(n, n, &trip).unwrap();
+            let mut want = vec![BTreeSet::new(); n];
+            for &(i, j) in &pairs {
+                if i != j {
+                    want[i].insert(j as i32);
+                    want[j].insert(i as i32);
+                }
+            }
+            let (xadj, adjncy) = extract_adjacency(a.symbolic()).unwrap();
+            assert_eq!(xadj.len(), n + 1);
+            for v in 0..n {
+                let got = &adjncy[xadj[v] as usize..xadj[v + 1] as usize];
+                let exp: Vec<i32> = want[v].iter().copied().collect();
+                assert_eq!(got, exp.as_slice(), "{storage}: vertex {v}");
+            }
+        }
     }
 
     // ---- MetisOptions ----
