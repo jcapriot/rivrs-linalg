@@ -1,9 +1,18 @@
 //! Symbolic analysis for APTP (A Posteriori Threshold Pivoting) factorization.
 //!
 //! This module provides [`AptpSymbolic`], the symbolic analysis result for the
-//! APTP-based sparse symmetric indefinite LDL^T solver. It composes faer's
-//! [`SymbolicCholesky`] with APTP-specific metadata: elimination tree parent
-//! pointers, per-column nonzero counts, and heuristic pivot buffer estimates.
+//! APTP-based sparse symmetric indefinite LDL^T solver. It holds the
+//! fill-reducing permutation and faer's simplicial or supernodal structure
+//! ([`SymbolicCholeskyRaw`]) together with APTP-specific metadata: elimination
+//! tree parent pointers, per-column nonzero counts, and heuristic pivot buffer
+//! estimates.
+//!
+//! The elimination tree and column counts are computed once, in near-linear
+//! time (see `colcount`), and handed to faer's supernodal (or simplicial)
+//! symbolic routine. faer's all-in-one `factorize_symbolic_cholesky` computes
+//! them with a row-subtree walk that costs `O(nnz(L))` and does not return
+//! them, which made the etree pass the largest cost of analysis after METIS on
+//! large 3D problems.
 //!
 //! The symbolic analysis is the first step of the three-phase
 //! analyze → factorize → solve pipeline. The result is reusable across multiple
@@ -23,18 +32,29 @@
 
 use std::fmt;
 
-use faer::Side;
-use faer::dyn_stack::MemStack;
+use faer::dyn_stack::{MemBuffer, MemStack};
+use faer::perm::{Perm, PermRef};
+use faer::sparse::linalg::amd;
 use faer::sparse::linalg::cholesky::simplicial::{
-    prefactorize_symbolic_cholesky, prefactorize_symbolic_cholesky_scratch,
+    EliminationTreeRef, factorize_simplicial_symbolic_cholesky,
+    factorize_simplicial_symbolic_cholesky_scratch,
+};
+use faer::sparse::linalg::cholesky::supernodal::{
+    factorize_supernodal_symbolic_cholesky, factorize_supernodal_symbolic_cholesky_scratch,
 };
 use faer::sparse::linalg::cholesky::{
-    CholeskySymbolicParams, SymbolicCholesky, SymbolicCholeskyRaw, SymmetricOrdering,
-    factorize_symbolic_cholesky,
+    CholeskySymbolicParams, SymbolicCholeskyRaw, SymmetricOrdering,
 };
 use faer::sparse::{SymbolicSparseColMat, SymbolicSparseColMatRef};
 
+use super::colcount::etree_and_col_counts;
 use crate::error::SparseError;
+
+/// faer's supernodal/simplicial switch: supernodal when
+/// `flops / nnz(L) > threshold * SUPERNODAL_RATIO_FACTOR`. Same constant as
+/// faer's private `CHOLESKY_SUPERNODAL_RATIO_FACTOR`, so the choice matches
+/// `factorize_symbolic_cholesky`.
+const SUPERNODAL_RATIO_FACTOR: f64 = 40.0;
 
 /// Build the upper triangle of the permuted pattern P^T A P.
 ///
@@ -43,10 +63,10 @@ use crate::error::SparseError;
 /// symmetric and upper-triangle-only storage give the same result. Entry
 /// `(i, j)` lands at `(min(p_i, p_j), max(p_i, p_j))` with `p = perm_inv`.
 ///
-/// Row indices are not sorted within a column. `prefactorize_symbolic_cholesky`
-/// does not need them sorted (faer passes it the unsorted output of its own
-/// permutation step), and skipping the sort keeps this pass to two sweeps
-/// over the entries.
+/// Row indices are not sorted within a column. Neither the column count pass
+/// nor faer's symbolic routines need them sorted (faer passes them the
+/// unsorted output of its own permutation step), and skipping the sort keeps
+/// this pass to two sweeps over the entries.
 ///
 /// # Arguments
 ///
@@ -92,11 +112,18 @@ pub(crate) fn permute_symbolic_upper_triangle(
     SymbolicSparseColMat::new_unsorted_checked(n, n, col_ptr, None, row_idx)
 }
 
+/// Owned copy of a permutation.
+fn owned_perm(perm: PermRef<'_, usize>) -> Perm<usize> {
+    let (fwd, inv) = perm.arrays();
+    Perm::new_checked(fwd.into(), inv.into(), fwd.len())
+}
+
 /// Symbolic analysis result for APTP factorization.
 ///
-/// Wraps faer's [`SymbolicCholesky`] and supplements it with APTP-specific
-/// metadata that faer does not expose: the elimination tree parent pointers,
-/// per-column nonzero counts, and heuristic delayed-pivot buffer estimates.
+/// Holds the fill-reducing permutation and faer's [`SymbolicCholeskyRaw`]
+/// structure, plus APTP-specific metadata that faer does not expose: the
+/// elimination tree parent pointers, per-column nonzero counts, and heuristic
+/// delayed-pivot buffer estimates.
 ///
 /// Created via [`AptpSymbolic::analyze`], which is deterministic: the same
 /// matrix and ordering always produce identical results.
@@ -125,15 +152,20 @@ pub(crate) fn permute_symbolic_upper_triangle(
 /// println!("{}", symbolic.statistics());
 /// ```
 pub struct AptpSymbolic {
-    /// faer's symbolic factorization result (permutation, L structure, simplicial/supernodal).
-    inner: SymbolicCholesky<usize>,
+    /// Matrix dimension.
+    n: usize,
+
+    /// Fill-reducing permutation (`None` for the identity ordering).
+    perm: Option<Perm<usize>>,
+
+    /// faer's symbolic structure of L (simplicial or supernodal).
+    raw: SymbolicCholeskyRaw<usize>,
 
     /// Elimination tree parent pointers for the permuted matrix.
     /// `etree[j]` is the parent of column `j` in the elimination tree, or `-1` if `j` is a root.
-    /// Computed via `prefactorize_symbolic_cholesky` on the permuted structure.
     etree: Vec<isize>,
 
-    /// Predicted nonzero count per column of L (from `prefactorize_symbolic_cholesky`).
+    /// Predicted nonzero count per column of L, diagonal included.
     col_counts: Vec<usize>,
 
     /// Per-supernode (supernodal mode) or per-column (simplicial mode) extra space
@@ -248,79 +280,136 @@ impl AptpSymbolic {
         }
 
         let n = nrows;
+        let params = CholeskySymbolicParams::default();
 
-        // Step 1: Call factorize_symbolic_cholesky for the full symbolic result
-        let inner = factorize_symbolic_cholesky(
-            matrix,
-            Side::Upper,
-            ordering,
-            CholeskySymbolicParams::default(),
-        )
-        .map_err(|e| SparseError::AnalysisFailure {
-            reason: format!("faer symbolic Cholesky failed: {}", e),
-        })?;
+        // Step 1: Fill-reducing permutation. AMD also reports its flop count,
+        // which faer uses for the supernodal/simplicial choice.
+        let (perm, amd_flops) = Self::ordering_permutation(matrix, ordering, &params)?;
 
-        // Step 2: Compute etree and col_counts on the permuted structure
-        // We need to apply the permutation to get the correct permuted etree.
-        let (etree, col_counts) = if n == 0 {
-            (Vec::new(), Vec::new())
-        } else {
-            Self::compute_permuted_etree_and_col_counts(matrix, &inner)?
+        // Step 2: Elimination tree and column counts of P^T A P, in
+        // near-linear time (Gilbert, Ng & Peyton 1994).
+        let identity: Vec<usize>;
+        let perm_inv: &[usize] = match &perm {
+            Some(perm) => perm.as_ref().arrays().1,
+            None => {
+                identity = (0..n).collect();
+                &identity
+            }
         };
+        let upper = permute_symbolic_upper_triangle(matrix, perm_inv);
+        let (etree, col_counts) = etree_and_col_counts(upper.as_ref());
 
-        // Step 3: Compute pivot buffer estimates using the 10% heuristic
+        // Step 3: Supernodal (or simplicial) structure of L from the etree and
+        // counts, the same way faer's `factorize_symbolic_cholesky` does it.
+        let raw = Self::factor_structure(upper.as_ref(), &etree, &col_counts, amd_flops, &params)?;
+
+        // Step 4: Compute pivot buffer estimates using the 10% heuristic
         // Hogg et al. (2016), Section 2.4: delayed pivots propagate entries
         // up the assembly tree. We estimate 10% of the column count per unit
         // (supernode or column) as extra buffer space.
-        let pivot_buffer = Self::compute_pivot_buffer(&inner, &col_counts);
+        let pivot_buffer = Self::compute_pivot_buffer(&raw, &col_counts);
 
         Ok(AptpSymbolic {
-            inner,
+            n,
+            perm,
+            raw,
             etree,
             col_counts,
             pivot_buffer,
         })
     }
 
-    /// Compute the elimination tree and column counts on the permuted matrix structure.
-    ///
-    /// Builds the upper triangle of P^T A P with [`permute_symbolic_upper_triangle`]
-    /// and calls `prefactorize_symbolic_cholesky` on it to get the etree parent
-    /// pointers and column counts. faer computes the same two arrays inside
-    /// `factorize_symbolic_cholesky` but does not return them, so this repeats
-    /// that step (two sweeps over the entries plus the O(nnz · α(n)) pass).
-    fn compute_permuted_etree_and_col_counts(
+    /// Fill-reducing permutation for `ordering`, and AMD's flop count when AMD
+    /// computed it.
+    fn ordering_permutation(
         matrix: SymbolicSparseColMatRef<'_, usize>,
-        inner: &SymbolicCholesky<usize>,
-    ) -> Result<(Vec<isize>, Vec<usize>), SparseError> {
+        ordering: SymmetricOrdering<'_, usize>,
+        params: &CholeskySymbolicParams<'_>,
+    ) -> Result<(Option<Perm<usize>>, Option<f64>), SparseError> {
         let n = matrix.nrows();
-
-        let identity: Vec<usize>;
-        let perm_inv: &[usize] = match inner.perm() {
-            Some(perm) => perm.arrays().1,
-            None => {
-                identity = (0..n).collect();
-                &identity
+        match ordering {
+            SymmetricOrdering::Identity => Ok((None, None)),
+            SymmetricOrdering::Custom(perm) => Ok((Some(owned_perm(perm)), None)),
+            SymmetricOrdering::Amd => {
+                let mut fwd = vec![0usize; n];
+                let mut inv = vec![0usize; n];
+                let mut mem = MemBuffer::new(amd::order_maybe_unsorted_scratch::<usize>(
+                    n,
+                    matrix.compute_nnz(),
+                ));
+                let flops = amd::order_maybe_unsorted(
+                    &mut fwd,
+                    &mut inv,
+                    matrix,
+                    params.amd_params,
+                    MemStack::new(&mut mem),
+                )
+                .map_err(|e| SparseError::AnalysisFailure {
+                    reason: format!("faer AMD ordering failed: {}", e),
+                })?;
+                let perm = Perm::new_checked(fwd.into_boxed_slice(), inv.into_boxed_slice(), n);
+                Ok((Some(perm), Some(flops.n_div + flops.n_mult_subs_ldl)))
             }
+        }
+    }
+
+    /// Simplicial or supernodal structure of L from the permuted upper
+    /// pattern, its elimination tree and its column counts.
+    ///
+    /// Picks between the two with faer's rule (supernodal when the flop count
+    /// per nonzero of L is large), using AMD's flop count when there is one and
+    /// otherwise the LDL^T count from the column counts, as faer does.
+    fn factor_structure(
+        upper: SymbolicSparseColMatRef<'_, usize>,
+        etree: &[isize],
+        col_counts: &[usize],
+        amd_flops: Option<f64>,
+        params: &CholeskySymbolicParams<'_>,
+    ) -> Result<SymbolicCholeskyRaw<usize>, SparseError> {
+        let n = col_counts.len();
+        let l_nnz: usize = col_counts.iter().sum();
+        let flops = amd_flops.unwrap_or_else(|| {
+            let (n_div, n_mult) = col_counts.iter().fold((0u128, 0u128), |(d, m), &c| {
+                let c = c as u128;
+                (d + c, m + c * (c + 1) / 2)
+            });
+            n_div as f64 + n_mult as f64
+        });
+        let supernodal = flops / l_nnz as f64
+            > params.supernodal_flop_ratio_threshold.0 * SUPERNODAL_RATIO_FACTOR;
+
+        // SAFETY: `from_inner` asks for an array filled by faer's
+        // `prefactorize_symbolic_cholesky` on the same matrix. The elimination
+        // tree of a matrix is unique, and `etree_and_col_counts` computes it
+        // from the same pattern (the tests in `colcount` check that the two
+        // arrays are identical), so every entry is -1 or a parent index in
+        // `j+1..n`.
+        let etree = unsafe { EliminationTreeRef::<usize>::from_inner(etree) };
+        let raw = if supernodal {
+            let mut mem =
+                MemBuffer::new(factorize_supernodal_symbolic_cholesky_scratch::<usize>(n));
+            factorize_supernodal_symbolic_cholesky(
+                upper,
+                etree,
+                col_counts,
+                MemStack::new(&mut mem),
+                params.supernodal_params,
+            )
+            .map(SymbolicCholeskyRaw::Supernodal)
+        } else {
+            let mut mem =
+                MemBuffer::new(factorize_simplicial_symbolic_cholesky_scratch::<usize>(n));
+            factorize_simplicial_symbolic_cholesky(
+                upper,
+                etree,
+                col_counts,
+                MemStack::new(&mut mem),
+            )
+            .map(SymbolicCholeskyRaw::Simplicial)
         };
-        let permuted = permute_symbolic_upper_triangle(matrix, perm_inv);
-
-        let mut etree_buf = vec![0isize; n];
-        let mut col_counts_buf = vec![0usize; n];
-
-        let scratch_req =
-            prefactorize_symbolic_cholesky_scratch::<usize>(n, permuted.row_idx().len());
-        let mut mem = faer::dyn_stack::MemBuffer::new(scratch_req);
-        let stack = MemStack::new(&mut mem);
-
-        let _etree_ref = prefactorize_symbolic_cholesky(
-            &mut etree_buf,
-            &mut col_counts_buf,
-            permuted.as_ref(),
-            stack,
-        );
-
-        Ok((etree_buf, col_counts_buf))
+        raw.map_err(|e| SparseError::AnalysisFailure {
+            reason: format!("faer symbolic Cholesky failed: {}", e),
+        })
     }
 
     /// Compute per-unit pivot buffer estimates using the 10% heuristic.
@@ -336,10 +425,10 @@ impl AptpSymbolic {
     ///
     /// Reference: Hogg et al. (2016), Section 2.4 — delayed pivot propagation
     /// and workspace estimation.
-    fn compute_pivot_buffer(inner: &SymbolicCholesky<usize>, col_counts: &[usize]) -> Vec<usize> {
+    fn compute_pivot_buffer(raw: &SymbolicCholeskyRaw<usize>, col_counts: &[usize]) -> Vec<usize> {
         const BUFFER_FRACTION: f64 = 0.10;
 
-        match inner.raw() {
+        match raw {
             SymbolicCholeskyRaw::Supernodal(sn) => {
                 let ns = sn.n_supernodes();
                 let begin = sn.supernode_begin();
@@ -360,7 +449,7 @@ impl AptpSymbolic {
         }
     }
 
-    // ---- faer-delegating accessors ----
+    // ---- permutation and faer structure accessors ----
 
     /// Returns the fill-reducing permutation, if one was computed.
     ///
@@ -381,8 +470,8 @@ impl AptpSymbolic {
     /// }
     /// # Ok::<(), rivrs_sparse::error::SparseError>(())
     /// ```
-    pub fn perm(&self) -> Option<faer::perm::PermRef<'_, usize>> {
-        self.inner.perm()
+    pub fn perm(&self) -> Option<PermRef<'_, usize>> {
+        self.perm.as_ref().map(|perm| perm.as_ref())
     }
 
     /// Returns the forward and inverse permutation arrays as owned vectors.
@@ -393,7 +482,7 @@ impl AptpSymbolic {
     /// - `fwd[new_index] = old_index`
     /// - `inv[old_index] = new_index`
     pub fn perm_vecs(&self) -> (Vec<usize>, Vec<usize>) {
-        if let Some(perm) = self.inner.perm() {
+        if let Some(perm) = self.perm() {
             let (fwd, inv) = perm.arrays();
             (fwd.to_vec(), inv.to_vec())
         } else {
@@ -405,17 +494,20 @@ impl AptpSymbolic {
 
     /// Returns the predicted number of nonzeros in the L factor.
     pub fn predicted_nnz(&self) -> usize {
-        self.inner.len_val()
+        match &self.raw {
+            SymbolicCholeskyRaw::Simplicial(sym) => sym.len_val(),
+            SymbolicCholeskyRaw::Supernodal(sym) => sym.len_val(),
+        }
     }
 
     /// Returns the number of rows in the matrix.
     pub fn nrows(&self) -> usize {
-        self.inner.nrows()
+        self.n
     }
 
     /// Returns the number of columns in the matrix.
     pub fn ncols(&self) -> usize {
-        self.inner.ncols()
+        self.n
     }
 
     /// Returns a reference to the inner symbolic structure (simplicial or supernodal).
@@ -423,14 +515,7 @@ impl AptpSymbolic {
     /// This enables downstream code to access faer's full symbolic API, including
     /// workspace estimation for numeric factorization.
     pub fn raw(&self) -> &SymbolicCholeskyRaw<usize> {
-        self.inner.raw()
-    }
-
-    /// Returns a reference to the inner `SymbolicCholesky`.
-    ///
-    /// Useful for passing directly to faer's numeric factorization routines.
-    pub fn inner(&self) -> &SymbolicCholesky<usize> {
-        &self.inner
+        &self.raw
     }
 
     // ---- APTP-specific accessors ----
@@ -469,14 +554,14 @@ impl AptpSymbolic {
 
     /// Returns whether faer chose supernodal over simplicial factorization.
     pub fn is_supernodal(&self) -> bool {
-        matches!(self.inner.raw(), SymbolicCholeskyRaw::Supernodal(_))
+        matches!(&self.raw, SymbolicCholeskyRaw::Supernodal(_))
     }
 
     /// Returns the number of supernodes, if the result is supernodal.
     ///
     /// Returns `None` for simplicial factorization.
     pub fn n_supernodes(&self) -> Option<usize> {
-        match self.inner.raw() {
+        match &self.raw {
             SymbolicCholeskyRaw::Supernodal(sn) => Some(sn.n_supernodes()),
             SymbolicCholeskyRaw::Simplicial(_) => None,
         }
@@ -486,7 +571,7 @@ impl AptpSymbolic {
     ///
     /// Returns `None` for simplicial factorization.
     pub fn supernode_begin(&self) -> Option<&[usize]> {
-        match self.inner.raw() {
+        match &self.raw {
             SymbolicCholeskyRaw::Supernodal(sn) => Some(sn.supernode_begin()),
             SymbolicCholeskyRaw::Simplicial(_) => None,
         }
@@ -496,7 +581,7 @@ impl AptpSymbolic {
     ///
     /// Returns `None` for simplicial factorization.
     pub fn supernode_end(&self) -> Option<&[usize]> {
-        match self.inner.raw() {
+        match &self.raw {
             SymbolicCholeskyRaw::Supernodal(sn) => Some(sn.supernode_end()),
             SymbolicCholeskyRaw::Simplicial(_) => None,
         }
@@ -513,7 +598,7 @@ impl AptpSymbolic {
     ///
     /// Panics if `s >= n_supernodes()` for a supernodal factorization.
     pub fn supernode_pattern(&self, s: usize) -> Option<&[usize]> {
-        match self.inner.raw() {
+        match &self.raw {
             SymbolicCholeskyRaw::Supernodal(sn) => Some(sn.supernode(s).pattern()),
             SymbolicCholeskyRaw::Simplicial(_) => None,
         }
@@ -537,7 +622,7 @@ impl AptpSymbolic {
     // If multifrontal factorization traverses the assembly tree for all supernodes,
     // consider precomputing a parent array in `analyze()` for O(1) per lookup.
     pub fn supernode_parent(&self, s: usize) -> Option<usize> {
-        match self.inner.raw() {
+        match &self.raw {
             SymbolicCholeskyRaw::Supernodal(sn) => {
                 let begin = sn.supernode_begin();
                 let end = sn.supernode_end();

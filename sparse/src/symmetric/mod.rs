@@ -21,6 +21,7 @@
 //!   Solving Symmetric Linear Systems", Math. Comp.
 
 pub(crate) mod amalgamation;
+pub(crate) mod colcount;
 pub mod diagonal;
 pub mod factor;
 pub mod inertia;

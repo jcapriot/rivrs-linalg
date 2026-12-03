@@ -78,7 +78,8 @@ src/
 │   ├── pivot.rs        # PivotType, Block2x2
 │   ├── diagonal.rs     # MixedDiagonal (D factor: mixed 1x1/2x2, solve, inertia)
 │   ├── inertia.rs      # Inertia (eigenvalue sign counts)
-│   ├── symbolic.rs     # AptpSymbolic (wraps faer's SymbolicCholesky + pivot buffer estimates)
+│   ├── symbolic.rs     # AptpSymbolic (perm + faer's SymbolicCholeskyRaw + etree, col counts, pivot buffer estimates)
+│   ├── colcount.rs     # Elimination tree + Gilbert-Ng-Peyton column counts (internal)
 │   ├── factor.rs       # Dense APTP kernel: aptp_factor_in_place(), factor_inner (BLAS-3)
 │   ├── numeric.rs      # AptpNumeric::factor() — multifrontal factorization loop
 │   ├── solve.rs        # aptp_solve() — per-supernode forward/diagonal/backward solve
@@ -281,7 +282,7 @@ The two-level architecture uses TPP (Threshold Partial Pivoting) as the primary 
 ### Key Types
 
 - `SparseLDLT` — user-facing solver (analyze/factor/solve), handles MC64 scaling
-- `AptpSymbolic` — wraps faer's `SymbolicCholesky` + APTP-specific pivot buffer estimates
+- `AptpSymbolic` — fill-reducing permutation + faer's `SymbolicCholeskyRaw` (built from our own etree and GNP column counts) + APTP-specific pivot buffer estimates
 - `AptpNumeric` — multifrontal factorization result (per-supernode L, D, permutations)
 - `MixedDiagonal` — the D factor with mixed 1x1/2x2 blocks (`solve_in_place`, `compute_inertia`)
 - `OrderingStrategy` — `Amd`, `Metis`, `MatchOrderMetis` (default)
@@ -298,7 +299,7 @@ for concepts faer doesn't have.
 
 - **Accept faer types as inputs**: `SparseColMat<usize, f64>`, `PermRef`, `SymmetricOrdering`, `SymbolicSparseColMatRef`
 - **Return faer types where they fit**: permutations as `Perm<usize>` (not custom wrappers), sparse matrices as `SparseColMat`
-- **Compose, don't wrap**: our structs contain faer results as fields with accessor methods that delegate, rather than copying data into our own arrays (e.g., `AptpSymbolic` stores `SymbolicCholesky<usize>` and delegates `perm()`, `predicted_nnz()`)
+- **Compose, don't wrap**: our structs contain faer results as fields with accessor methods that delegate, rather than copying data into our own arrays (e.g., `AptpSymbolic` stores faer's `SymbolicCholeskyRaw<usize>` and a `Perm<usize>` and delegates `raw()`, `predicted_nnz()`; it skips `factorize_symbolic_cholesky` only because that recomputes the column counts in O(nnz(L)) and doesn't return them)
 - **Only add types for genuinely new concepts**: `PivotType`, `MixedDiagonal`, `AptpSymbolic` — things faer doesn't model
 - **Prefer high-level faer APIs over low-level primitives**: use `factorize_symbolic_cholesky` over manual `prefactorize_symbolic_cholesky` + `factorize_simplicial_symbolic_cholesky`, unless we need fine-grained control
 
@@ -306,7 +307,7 @@ for concepts faer doesn't have.
 
 - Defining a custom `Permutation` struct when `faer::perm::Perm<usize>` works
 - Adding type aliases like `AptpMatrix<T>` for `SparseColMat<usize, f64>` — faer types are already well-named
-- Re-implementing CSC storage, elimination tree computation, or AMD ordering
+- Re-implementing CSC storage, elimination tree computation, or AMD ordering (the one exception is `colcount.rs`: faer's etree/column count pass costs O(nnz(L)) and was the largest analysis cost after METIS on 3D problems)
 - Hiding faer types behind opaque wrappers that prevent interop with the faer ecosystem
 
 ## Code Architecture
