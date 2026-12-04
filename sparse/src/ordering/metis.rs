@@ -491,8 +491,9 @@ fn split_matching_cycles(
 /// original matrix sparsity pattern and cycle decomposition.
 ///
 /// Each condensed super-node absorbs all edges from its constituent original
-/// indices. Duplicate edges and self-loops are removed using a marker array.
-/// The output is a full symmetric graph in METIS CSR format.
+/// indices. Duplicate edges and self-loops are removed, and each neighbor list
+/// is sorted. The output is a full symmetric graph in METIS CSR format. With
+/// no 2-cycles this is the plain graph from [`extract_adjacency`].
 ///
 /// # Arguments
 ///
@@ -502,67 +503,14 @@ fn build_condensed_adjacency(
     matrix: SymbolicSparseColMatRef<'_, usize>,
     decomp: &CycleDecomposition,
 ) -> Result<(Vec<i32>, Vec<i32>), SparseError> {
-    let n = matrix.nrows();
-    let col_ptrs = matrix.col_ptr();
-    let row_indices = matrix.row_idx();
-    let cdim = decomp.condensed_dim;
-
-    // Build symmetric neighbor lists for condensed nodes using marker dedup
-    let mut neighbors: Vec<Vec<i32>> = vec![Vec::new(); cdim];
-    let mut marker = vec![usize::MAX; cdim]; // marker[cnode] = current source cnode
-
-    for col in 0..n {
-        let c_col = decomp.old_to_new[col];
-
-        // For 2-cycle second members: old_to_new maps to same condensed index
-        // as the first member. The marker dedup handles this — we process both
-        // columns of a pair, and all edges merge into the same condensed node.
-
-        // Mark self to avoid self-loops
-        marker[c_col] = c_col;
-
-        let start = col_ptrs[col];
-        let end = col_ptrs[col + 1];
-        for &row in &row_indices[start..end] {
-            let c_row = decomp.old_to_new[row];
-            if marker[c_row] != c_col {
-                marker[c_row] = c_col;
-                // Add edge in both directions (symmetric)
-                neighbors[c_col].push(c_row as i32);
-                neighbors[c_row].push(c_col as i32);
-            }
-        }
+    if decomp.two_cycles == 0 {
+        // Every node is its own super-node, numbered in order (the cycle walk
+        // assigns indices as it reaches each node), so this is the plain graph.
+        debug_assert!(decomp.old_to_new.iter().enumerate().all(|(i, &c)| i == c));
+        return extract_adjacency(matrix);
     }
-
-    // Deduplicate (the bidirectional insertion can create duplicates when
-    // both col→row and row→col are visited from the original CSC)
-    for nbrs in &mut neighbors {
-        nbrs.sort_unstable();
-        nbrs.dedup();
-    }
-
-    // Validate total edges fit in i32
-    let total_edges: usize = neighbors.iter().map(|v| v.len()).sum();
-    if total_edges > i32::MAX as usize {
-        return Err(SparseError::InvalidInput {
-            reason: format!(
-                "Condensed adjacency entries {} exceeds i32::MAX",
-                total_edges
-            ),
-        });
-    }
-
-    // Build CSR arrays
-    let mut xadj = Vec::with_capacity(cdim + 1);
-    xadj.push(0i32);
-    let mut adjncy = Vec::with_capacity(total_edges);
-
-    for nbrs in &neighbors {
-        adjncy.extend_from_slice(nbrs);
-        xadj.push(adjncy.len() as i32);
-    }
-
-    Ok((xadj, adjncy))
+    let old_to_new = &decomp.old_to_new;
+    mapped_adjacency(matrix, decomp.condensed_dim, |i| old_to_new[i])
 }
 
 /// Expand a condensed METIS ordering back to full-size permutation.
@@ -706,35 +654,53 @@ fn call_metis_node_nd(
 fn extract_adjacency(
     matrix: SymbolicSparseColMatRef<'_, usize>,
 ) -> Result<(Vec<i32>, Vec<i32>), SparseError> {
-    // Callers check n <= i32::MAX, so every vertex index fits in i32.
-    let n = matrix.nrows();
+    mapped_adjacency(matrix, matrix.nrows(), |i| i)
+}
 
-    // Pass 1: an upper bound on each vertex's degree. Every off-diagonal entry
-    // adds one neighbor to both of its vertices; with full symmetric storage
-    // each edge is seen twice and the duplicates are removed below.
-    let mut start = vec![0usize; n + 1];
+/// CSR adjacency of the graph whose vertex `map(i)` (in `0..dim`) stands for
+/// matrix index `i`. Edges inside one vertex are dropped, and each neighbor
+/// list is sorted and deduplicated (METIS's result depends on neighbor order).
+/// `extract_adjacency` uses the identity map, and `build_condensed_adjacency`
+/// maps both members of a 2-cycle to one vertex.
+fn mapped_adjacency(
+    matrix: SymbolicSparseColMatRef<'_, usize>,
+    dim: usize,
+    map: impl Fn(usize) -> usize,
+) -> Result<(Vec<i32>, Vec<i32>), SparseError> {
+    // Callers check dim <= i32::MAX, so every vertex index fits in i32.
+    let n = matrix.ncols();
+
+    // Pass 1: an upper bound on each vertex's degree. Every entry joining two
+    // different vertices adds one neighbor to both; with full symmetric
+    // storage (or merged 2-cycles) an edge is seen more than once and the
+    // duplicates are removed below.
+    let mut start = vec![0usize; dim + 1];
     for j in 0..n {
+        let cj = map(j);
         for &i in matrix.row_idx_of_col_raw(j) {
-            if i != j {
-                start[i + 1] += 1;
-                start[j + 1] += 1;
+            let ci = map(i);
+            if ci != cj {
+                start[ci + 1] += 1;
+                start[cj + 1] += 1;
             }
         }
     }
-    for v in 0..n {
+    for v in 0..dim {
         start[v + 1] += start[v];
     }
 
     // Pass 2: scatter both directions of every edge into one buffer.
-    let mut next = start[..n].to_vec();
-    let mut buf = vec![0i32; start[n]];
+    let mut next = start[..dim].to_vec();
+    let mut buf = vec![0i32; start[dim]];
     for j in 0..n {
+        let cj = map(j);
         for &i in matrix.row_idx_of_col_raw(j) {
-            if i != j {
-                buf[next[j]] = i as i32;
-                next[j] += 1;
-                buf[next[i]] = j as i32;
-                next[i] += 1;
+            let ci = map(i);
+            if ci != cj {
+                buf[next[cj]] = ci as i32;
+                next[cj] += 1;
+                buf[next[ci]] = cj as i32;
+                next[ci] += 1;
             }
         }
     }
@@ -742,10 +708,10 @@ fn extract_adjacency(
 
     // Sort and deduplicate each list, compacting in place. The write cursor
     // never passes the read cursor, so the unread part of a list is intact.
-    let mut xadj = Vec::with_capacity(n + 1);
+    let mut xadj = Vec::with_capacity(dim + 1);
     xadj.push(0i32);
     let mut w = 0usize;
-    for v in 0..n {
+    for v in 0..dim {
         let (lo, hi) = (start[v], start[v + 1]);
         buf[lo..hi].sort_unstable();
         let mut last = -1i32;
@@ -1599,6 +1565,87 @@ mod tests {
                 let got = &adjncy[xadj[v] as usize..xadj[v + 1] as usize];
                 let exp: Vec<i32> = want[v].iter().copied().collect();
                 assert_eq!(got, exp.as_slice(), "{storage}: vertex {v}");
+            }
+        }
+    }
+
+    /// `build_condensed_adjacency` must give the sorted, deduplicated
+    /// neighbor lists of the condensed graph, with and without 2-cycles and
+    /// with unmatched nodes.
+    #[test]
+    fn test_condensed_adjacency_matches_reference() {
+        use std::collections::BTreeSet;
+        let n = 300;
+        let mut state = 0xD1B5_4A32_D192_ED03u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut trip = Vec::new();
+        for i in 0..n {
+            trip.push(Triplet::new(i, i, 1.0));
+        }
+        for _ in 0..2000 {
+            let i = (next() % n as u64) as usize;
+            let j = (next() % n as u64) as usize;
+            if i != j {
+                trip.push(Triplet::new(i.min(j), i.max(j), 1.0));
+            }
+        }
+        let a = SparseColMat::<usize, f64>::try_new_from_triplets(n, n, &trip).unwrap();
+        for case in ["singletons", "pairs", "pairs-unmatched", "cycles"] {
+            let mut fwd: Vec<usize> = (0..n).collect();
+            let mut is_matched = vec![true; n];
+            match case {
+                "singletons" => {
+                    for i in (0..n).step_by(11) {
+                        is_matched[i] = false;
+                    }
+                }
+                "pairs" | "pairs-unmatched" => {
+                    for p in 0..n / 5 {
+                        let (i, j) = (p * 5 + 1, (p * 37 + 3) % n);
+                        if fwd[i] == i && fwd[j] == j && i != j {
+                            fwd.swap(i, j);
+                        }
+                    }
+                    if case == "pairs-unmatched" {
+                        for i in (0..n).step_by(13) {
+                            if fwd[i] == i {
+                                is_matched[i] = false;
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    // one long cycle through every third index
+                    let idx: Vec<usize> = (0..n).step_by(3).collect();
+                    for w in 0..idx.len() {
+                        fwd[idx[w]] = idx[(w + 1) % idx.len()];
+                    }
+                }
+            }
+            let decomp = split_matching_cycles(&fwd, &is_matched, n);
+            assert_eq!(decomp.two_cycles == 0, case == "singletons", "{case}");
+            let cdim = decomp.condensed_dim;
+            let mut want = vec![BTreeSet::new(); cdim];
+            for j in 0..n {
+                for &i in a.symbolic().row_idx_of_col_raw(j) {
+                    let (ci, cj) = (decomp.old_to_new[i], decomp.old_to_new[j]);
+                    if ci != cj {
+                        want[ci].insert(cj as i32);
+                        want[cj].insert(ci as i32);
+                    }
+                }
+            }
+            let (xadj, adjncy) = build_condensed_adjacency(a.symbolic(), &decomp).unwrap();
+            assert_eq!(xadj.len(), cdim + 1, "{case}");
+            for v in 0..cdim {
+                let got = &adjncy[xadj[v] as usize..xadj[v + 1] as usize];
+                let exp: Vec<i32> = want[v].iter().copied().collect();
+                assert_eq!(got, exp.as_slice(), "{case}: vertex {v}");
             }
         }
     }

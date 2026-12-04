@@ -375,60 +375,102 @@ fn build_cost_graph(matrix: &SparseColMat<usize, f64>) -> CostGraph {
     let col_ptrs = symbolic.col_ptr();
     let row_indices = symbolic.row_idx();
 
-    // Step 1: Collect all (row, col, |value|) entries, expanding upper triangle to full.
-    // We store entries as (col, row, abs_val) grouped by column.
-    let mut col_entries: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
-
+    // Column j of the full matrix is the stored column j (the "direct"
+    // entries) merged with the mirror of every stored off-diagonal (j, i) in
+    // the other columns. Explicit zeros are skipped. The mirrored entries are
+    // scattered as a CSC transpose, so each column's list comes out in row
+    // order whatever the input, and merging the two sorted lists replaces a
+    // per-column sort. Entries stored in both triangles (full storage) appear
+    // in both lists, and the merge keeps the smaller magnitude, as the
+    // previous sort-and-dedup did.
+    let mut mirror_ptr = vec![0usize; n + 1];
     for j in 0..n {
-        let start = col_ptrs[j];
-        let end = col_ptrs[j + 1];
-        for k in start..end {
+        for k in col_ptrs[j]..col_ptrs[j + 1] {
             let i = row_indices[k];
-            let abs_val = values[k].abs();
-            if abs_val == 0.0 {
-                continue; // Skip explicit zeros
-            }
-            // Add (i, j) entry
-            col_entries[j].push((i, abs_val));
-            // If off-diagonal, also add (j, i) for symmetry
-            if i != j {
-                col_entries[i].push((j, abs_val));
+            if i != j && values[k] != 0.0 {
+                mirror_ptr[i + 1] += 1;
             }
         }
     }
-
-    // Sort each column's entries by row index and dedup.
-    // Dedup is needed when the input is full symmetric CSC (both triangles stored):
-    // the mirroring loop above would double-count off-diagonal entries.
-    // For upper-triangular input, dedup is a no-op.
-    for entries in &mut col_entries {
-        entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
-        entries.dedup_by_key(|entry| entry.0);
-    }
-
-    // Step 2: Compute column maxima in log domain
-    let mut col_max_log = vec![f64::NEG_INFINITY; n];
     for j in 0..n {
-        for &(_, abs_val) in &col_entries[j] {
-            let log_val = abs_val.ln();
-            if log_val > col_max_log[j] {
-                col_max_log[j] = log_val;
+        mirror_ptr[j + 1] += mirror_ptr[j];
+    }
+    // log|a| per stored entry, taken once and shared by both copies.
+    let log_abs: Vec<f64> = values.iter().map(|v| v.abs().ln()).collect();
+    let mut mirror_row = vec![0usize; mirror_ptr[n]];
+    let mut mirror_log = vec![0.0f64; mirror_ptr[n]];
+    let mut next = mirror_ptr[..n].to_vec();
+    for j in 0..n {
+        for k in col_ptrs[j]..col_ptrs[j + 1] {
+            let i = row_indices[k];
+            if i != j && values[k] != 0.0 {
+                mirror_row[next[i]] = j;
+                mirror_log[next[i]] = log_abs[k];
+                next[i] += 1;
             }
         }
     }
+    drop(next);
 
-    // Step 3: Build CSC with costs = col_max_log[j] - log|a[i,j]|
+    // Merge, keeping one entry per row (the smallest log|a|). `cost` holds
+    // log|a[i,j]| until the column maximum is known.
+    let cap = (col_ptrs[n] - col_ptrs[0]) + mirror_ptr[n];
     let mut col_ptr = Vec::with_capacity(n + 1);
-    let mut row_idx = Vec::new();
-    let mut cost = Vec::new();
-
+    let mut row_idx = Vec::with_capacity(cap);
+    let mut cost = Vec::with_capacity(cap);
+    let mut col_max_log = vec![f64::NEG_INFINITY; n];
+    let mut direct: Vec<(usize, f64)> = Vec::new();
     col_ptr.push(0);
     for j in 0..n {
-        for &(i, abs_val) in &col_entries[j] {
-            let c = col_max_log[j] - abs_val.ln();
-            row_idx.push(i);
-            cost.push(c);
+        let (lo, hi) = (col_ptrs[j], col_ptrs[j + 1]);
+        let rows = &row_indices[lo..hi];
+        // Stored rows are normally sorted; sort a copy of the column if not.
+        let sorted = rows.windows(2).all(|w| w[0] <= w[1]);
+        direct.clear();
+        direct.extend(
+            (lo..hi)
+                .filter(|&k| values[k] != 0.0)
+                .map(|k| (row_indices[k], log_abs[k])),
+        );
+        if !sorted {
+            direct.sort_by_key(|e| e.0);
         }
+        let mirror = mirror_ptr[j]..mirror_ptr[j + 1];
+        let col_start = row_idx.len();
+        let (mut a, mut b) = (0usize, mirror.start);
+        loop {
+            let take_direct = match (direct.get(a), b < mirror.end) {
+                (Some(&(r, _)), true) => r <= mirror_row[b],
+                (Some(_), false) => true,
+                (None, true) => false,
+                (None, false) => break,
+            };
+            let (r, log_val) = if take_direct {
+                a += 1;
+                direct[a - 1]
+            } else {
+                b += 1;
+                (mirror_row[b - 1], mirror_log[b - 1])
+            };
+            if row_idx.len() > col_start && row_idx[row_idx.len() - 1] == r {
+                let last = cost.len() - 1;
+                if log_val.total_cmp(&cost[last]).is_lt() {
+                    cost[last] = log_val;
+                }
+            } else {
+                row_idx.push(r);
+                cost.push(log_val);
+            }
+        }
+        // c[i,j] = col_max_log[j] - log|a[i,j]|
+        let col = &mut cost[col_start..];
+        let max = col
+            .iter()
+            .fold(f64::NEG_INFINITY, |m, &x| if x > m { x } else { m });
+        for c in col.iter_mut() {
+            *c = max - *c;
+        }
+        col_max_log[j] = max;
         col_ptr.push(row_idx.len());
     }
 
@@ -1256,6 +1298,113 @@ mod tests {
             "symmetric entry (1,2) should exist in col 2"
         );
         assert!(has_entry(1, 2), "entry (2,1) should exist in col 1");
+    }
+
+    /// The previous `build_cost_graph` (per-column vectors, sort and dedup),
+    /// kept as the reference for the transpose-based version.
+    fn reference_cost_graph(matrix: &SparseColMat<usize, f64>) -> CostGraph {
+        let n = matrix.nrows();
+        let col_ptrs = matrix.symbolic().col_ptr();
+        let row_indices = matrix.symbolic().row_idx();
+        let values = matrix.val();
+        let mut col_entries: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+        for j in 0..n {
+            for k in col_ptrs[j]..col_ptrs[j + 1] {
+                let i = row_indices[k];
+                let abs_val = values[k].abs();
+                if abs_val == 0.0 {
+                    continue;
+                }
+                col_entries[j].push((i, abs_val));
+                if i != j {
+                    col_entries[i].push((j, abs_val));
+                }
+            }
+        }
+        for entries in &mut col_entries {
+            entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+            entries.dedup_by_key(|entry| entry.0);
+        }
+        let mut col_max_log = vec![f64::NEG_INFINITY; n];
+        for j in 0..n {
+            for &(_, abs_val) in &col_entries[j] {
+                col_max_log[j] = col_max_log[j].max(abs_val.ln());
+            }
+        }
+        let mut col_ptr = vec![0];
+        let mut row_idx = Vec::new();
+        let mut cost = Vec::new();
+        for j in 0..n {
+            for &(i, abs_val) in &col_entries[j] {
+                row_idx.push(i);
+                cost.push(col_max_log[j] - abs_val.ln());
+            }
+            col_ptr.push(row_idx.len());
+        }
+        CostGraph {
+            col_ptr,
+            row_idx,
+            cost,
+            col_max_log,
+            n,
+        }
+    }
+
+    /// The cost graph must match the reference bit for bit with upper, lower
+    /// and full storage, explicit zeros, empty columns and (in full storage)
+    /// mirrored entries that disagree, where the smaller magnitude wins.
+    #[test]
+    fn test_build_cost_graph_matches_reference() {
+        let n = 200;
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut entries = Vec::new();
+        for _ in 0..1500 {
+            let i = (next() % n as u64) as usize;
+            let j = (next() % n as u64) as usize;
+            let v = match next() % 10 {
+                0 => 0.0,
+                r => (r as f64 - 5.0) * (1.0 + (next() % 1000) as f64 / 7.0),
+            };
+            entries.push((i.min(j), i.max(j), v));
+        }
+        for storage in ["upper", "lower", "full", "full-asym"] {
+            let mut trip = Vec::new();
+            for &(lo, hi, v) in &entries {
+                if lo == hi {
+                    if lo % 9 != 0 {
+                        trip.push(Triplet::new(lo, lo, v));
+                    }
+                    continue;
+                }
+                match storage {
+                    "upper" => trip.push(Triplet::new(lo, hi, v)),
+                    "lower" => trip.push(Triplet::new(hi, lo, v)),
+                    "full" => {
+                        trip.push(Triplet::new(lo, hi, v));
+                        trip.push(Triplet::new(hi, lo, v));
+                    }
+                    _ => {
+                        trip.push(Triplet::new(lo, hi, v));
+                        trip.push(Triplet::new(hi, lo, 2.5 * v));
+                    }
+                }
+            }
+            let a = SparseColMat::<usize, f64>::try_new_from_triplets(n, n, &trip).unwrap();
+            let got = build_cost_graph(&a);
+            let want = reference_cost_graph(&a);
+            assert_eq!(got.n, want.n, "{storage}");
+            assert_eq!(got.col_ptr, want.col_ptr, "{storage}");
+            assert_eq!(got.row_idx, want.row_idx, "{storage}");
+            let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&got.cost), bits(&want.cost), "{storage}");
+            assert_eq!(bits(&got.col_max_log), bits(&want.col_max_log), "{storage}");
+        }
     }
 
     // ---- greedy_initial_matching tests ----
