@@ -1736,8 +1736,11 @@ mod tests {
         let p = fwd(&metis_ordering_with(a.symbolic(), &MetisOptions { nseps: 1 }).unwrap());
         let (xadj, adjncy) = extract_adjacency(a.symbolic()).unwrap();
         let pat = feral_metis::CscPattern::new(a.nrows(), &xadj, &adjncy).unwrap();
-        let (direct, _, _) =
-            feral_metis::metis_order_full(&pat, &feral_metis::MetisOptions::default()).unwrap();
+        let opts = feral_metis::MetisOptions {
+            nseps: 1,
+            ..Default::default()
+        };
+        let (direct, _, _) = feral_metis::metis_order_full(&pat, &opts).unwrap();
         let direct: Vec<usize> = direct.iter().map(|&v| v as usize).collect();
         assert_eq!(p, direct);
     }

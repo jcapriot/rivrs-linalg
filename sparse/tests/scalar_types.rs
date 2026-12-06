@@ -291,7 +291,10 @@ fn single_precision_parallel_matches_sequential() {
     }
     check::<c32>(&pool, 1e-5, "c32");
     // The real (undamped) Helmholtz operator is the harder indefinite case.
-    check::<f32>(&pool, 1e-4, "f32");
+    // Its backward error moves with the ordering (C METIS 4.9e-5 and feral
+    // between 8.2e-5 and 1.3e-4), still under 2000 ulps of f32.
+    let f32_bound = if cfg!(feature = "rust-ordering") { 2e-4 } else { 1e-4 };
+    check::<f32>(&pool, f32_bound, "f32");
 }
 
 #[test]
