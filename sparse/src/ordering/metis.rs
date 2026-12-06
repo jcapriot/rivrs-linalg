@@ -565,6 +565,32 @@ fn identity_perm(n: usize) -> Perm<usize> {
     Perm::new_checked(id.clone().into_boxed_slice(), id.into_boxed_slice(), n)
 }
 
+/// `rust-ordering` build: the same contract as the C METIS path, computed by
+/// feral-metis (pure Rust, nested dissection on rayon) on the same adjacency.
+/// feral-metis has no global state, so no lock is needed.
+#[cfg(feature = "rust-ordering")]
+fn call_metis_node_nd(
+    n: usize,
+    xadj: &mut [i32],
+    adjncy: &mut [i32],
+    metis_options: &MetisOptions,
+) -> Result<(Vec<i32>, Vec<i32>), SparseError> {
+    let fail = |reason: String| SparseError::AnalysisFailure { reason };
+    let pattern = feral_metis::CscPattern::new(n, xadj, adjncy)
+        .ok_or_else(|| fail(format!("feral-metis: invalid adjacency (dim: {n})")))?;
+    let opts = feral_metis::MetisOptions {
+        nseps: metis_options.nseps.clamp(1, u32::MAX as usize) as u32,
+        ..Default::default()
+    };
+    let (perm, _, _) = feral_metis::metis_order_full(&pattern, &opts)
+        .map_err(|e| fail(format!("feral-metis: {e} (dim: {n})")))?;
+    let mut iperm = vec![0i32; n];
+    for (new, &old) in perm.iter().enumerate() {
+        iperm[old as usize] = new as i32;
+    }
+    Ok((perm, iperm))
+}
+
 /// Call METIS_NodeND on a CSR adjacency graph and return (perm, iperm) as i32 vectors.
 ///
 /// Handles options setup, FFI call, and error mapping. The caller is responsible
@@ -573,6 +599,7 @@ fn identity_perm(n: usize) -> Perm<usize> {
 /// Returns `(perm, iperm)` where:
 /// - `perm[new_pos] = old_idx` (forward permutation)
 /// - `iperm[old_idx] = new_pos` (inverse permutation)
+#[cfg(not(feature = "rust-ordering"))]
 fn call_metis_node_nd(
     n: usize,
     xadj: &mut [i32],
@@ -1698,6 +1725,21 @@ mod tests {
             let p = metis_ordering_with(a.symbolic(), &MetisOptions { nseps }).unwrap();
             assert_eq!(fwd(&p), base, "nseps = {nseps}");
         }
+    }
+
+    #[cfg(feature = "rust-ordering")]
+    #[test]
+    fn rust_ordering_is_used() {
+        // With the feature on, `Metis` must be feral-metis on the same
+        // adjacency, not C METIS.
+        let a = make_grid(40);
+        let p = fwd(&metis_ordering_with(a.symbolic(), &MetisOptions { nseps: 1 }).unwrap());
+        let (xadj, adjncy) = extract_adjacency(a.symbolic()).unwrap();
+        let pat = feral_metis::CscPattern::new(a.nrows(), &xadj, &adjncy).unwrap();
+        let (direct, _, _) =
+            feral_metis::metis_order_full(&pat, &feral_metis::MetisOptions::default()).unwrap();
+        let direct: Vec<usize> = direct.iter().map(|&v| v as usize).collect();
+        assert_eq!(p, direct);
     }
 
     #[test]

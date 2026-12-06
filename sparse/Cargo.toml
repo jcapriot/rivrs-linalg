@@ -17,6 +17,9 @@ faer = "0.24"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 metis-sys = "0.3"
+# Pure-Rust nested dissection replacing C METIS behind `rust-ordering`
+# (prototype). A sibling checkout of jcapriot/feral, branch rayon-nd.
+feral-metis = { path = "../../feral/crates/feral-metis", optional = true }
 rayon = "1"
 proptest = { version = "1.4", optional = true }
 rand = { version = "0.10", optional = true }
@@ -28,6 +31,8 @@ libc = "0.2"
 
 [features]
 test-util = ["rand", "rand_distr", "proptest"]
+# Order with feral-metis (pure Rust, rayon) instead of C METIS (prototype).
+rust-ordering = ["dep:feral-metis"]
 diagnostic = []
 
 [dev-dependencies]
