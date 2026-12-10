@@ -11,6 +11,7 @@ free of build-time dependencies on external solver libraries.
 |--------|---------|--------|--------|
 | SPRAL SSIDS | BSD-3 | `drivers/spral_benchmark.f90` | Working |
 | MUMPS | Public domain | `drivers/mumps_benchmark.f90` | Working |
+| feral | MIT | `feral/` (in-process Rust crate, see `feral/src/main.rs`) | Working |
 
 ## Directory Structure
 
